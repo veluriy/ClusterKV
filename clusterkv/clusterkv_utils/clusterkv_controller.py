@@ -35,6 +35,8 @@ class ClusterKVController:
 		                                      # PyTorch's pinned allocator, which rounds every block up to 2^k
 		exact_rows: bool = False,             # decode reads every row once (upstream reads the current token twice,
 		                                      # and one index past each head's row in the sparse layers)
+		merged_cache: Optional[MergedCache] = None,  # merge: the cache shared by the controllers of a batch
+		merge_slot: int = 0,                  # merge: this sequence's slot in it
 	):
 		assert score in ("centroid", "variance"), score
 		assert replace in (None, "mp", "mpvar"), replace
@@ -74,9 +76,11 @@ class ClusterKVController:
 				self.kv_cache[2+i] = torch.empty((kv_cache_size, 2, 1, self.num_kv_heads_, head_dim),
 												dtype=dtype, device=device)
 		self.merged: Optional[MergedCache] = None
+		self.merge_slot = merge_slot
 		if self.merge:
-			self.merged = MergedCache(num_layers, num_kv_heads, head_dim, sink, nlist, merge_window,
-									  max_new_tokens, merge_weight, dtype, device)
+			self.merged = merged_cache if merged_cache is not None else MergedCache(
+				num_layers, num_kv_heads, head_dim, sink, nlist, merge_window, max_new_tokens, merge_weight, dtype,
+				device)
 		
 		# ==================================== Offload related ====================================
 		self.default_stream = torch.cuda.default_stream()
@@ -383,11 +387,8 @@ class ClusterKVController:
 		self.stats = [None if s is None else ClusterStats(s.counts.clone(), s.mean_k.clone(), s.var_k.clone(),
 						None if s.mean_v is None else s.mean_v.clone()) for s in other.stats]
 		if other.merged is not None:
-			for i in range(2, self.num_layers):
-				self.merged.k[i].copy_(other.merged.k[i])
-				self.merged.v[i].copy_(other.merged.v[i])
-				self.merged.counts[i] = other.merged.counts[i].clone()
-				self.merged.var[i] = None if other.merged.var[i] is None else other.merged.var[i].clone()
+			assert self.merged is other.merged, "the controllers of a merged batch share one MergedCache"
+			self.merged.copy_slot(other.merge_slot, self.merge_slot)
 		self.prompt_len, self.kv_seqlen = other.prompt_len, other.kv_seqlen
 		self.build_cluster_finish = [True] * self.num_layers
 		torch.cuda.synchronize()

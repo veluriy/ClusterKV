@@ -91,6 +91,8 @@ class ClusterKVAttention(nn.Module):
                                        key_states.view(q_len, self.num_key_value_heads, self.head_dim),
                                        value_states.view(q_len, self.num_key_value_heads, self.head_dim),
                                        controllers[0], q_len)
+        elif q_len == 1 and self.layer_idx >= 2 and controllers[0].merge:
+            attn_output = self._attend_merged_batch(query_states, key_states, value_states, controllers)
         else:  # YUI-KV: batched projections, attention of every sequence with its own controller
             attn_output = torch.stack([
                 self._attend(query_states[b].reshape(q_len, self.num_heads, self.head_dim),
@@ -237,7 +239,8 @@ class ClusterKVAttention(nn.Module):
             build_cluster(controller, self.layer_idx, key_states[sink:q_len - window], 0, controller.nlist,
                           torch.cuda.default_stream(), values=value_states[sink:q_len - window],
                           generator=controller.generator)
-            merged.compact(self.layer_idx, key_states, value_states, controller.stats[self.layer_idx])
+            merged.compact(self.layer_idx, key_states, value_states, controller.stats[self.layer_idx],
+                           controller.merge_slot)
             # the index is only needed to build the slots
             controller.centroids[self.layer_idx] = None
             controller.cluster_size[self.layer_idx] = None
@@ -246,8 +249,32 @@ class ClusterKVAttention(nn.Module):
             controller.stats[self.layer_idx] = None
             return attn_output
         position = merged.prefix_len + controller.generated_len - 1
-        merged.append(self.layer_idx, position, key_states, value_states)
-        return merged.attend(self.layer_idx, query_states, position + 1)  # [1, H, D]
+        slots = slice(controller.merge_slot, controller.merge_slot + 1)
+        merged.append(self.layer_idx, position, key_states, value_states, slots)
+        return merged.attend(self.layer_idx, query_states, position + 1, slots)  # [1, H, D]
+
+    def _attend_merged_batch(self, query_states, key_states, value_states, controllers):
+        """YUI-KV merge, one decode step of a batch (layers >= 2): every sequence at the same position, their compact
+        caches in one MergedCache -> [bsz, 1, num_heads, head_dim]."""
+        bsz = len(controllers)
+        merged = controllers[0].merged
+        starts = {c.kv_seqlen - 1 for c in controllers}
+        assert len(starts) == 1 and all(c.merged is merged and c.merge_slot == b for b, c in enumerate(controllers))
+        start = starts.pop()
+        q = query_states.view(bsz, self.num_heads, self.head_dim)
+        k = key_states.view(bsz, self.num_key_value_heads, self.head_dim)
+        v = value_states.view(bsz, self.num_key_value_heads, self.head_dim)
+        if self.hf_rope is not None:
+            yui_ext.llama3_rope_(self.config.rope_scaling, self.config.rope_theta, q, k, start,
+                                 controllers[0].rope_cache, same_position=True)
+        else:
+            for b in range(bsz):
+                clusterkv.utils.apply_rope_in_place(q[b : b + 1], k[b : b + 1], start,
+                                                    rope_scale=self.config.rope_scaling,
+                                                    rope_theta=self.config.rope_theta)
+        position = merged.prefix_len + controllers[0].generated_len - 1
+        merged.append(self.layer_idx, position, k, v, slice(0, bsz))
+        return merged.attend(self.layer_idx, q, position + 1, slice(0, bsz))[:, None]
 
     def _output(self, attn_output, bsz, q_len, output_attentions, past_key_value):
         if bsz == 1:

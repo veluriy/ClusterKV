@@ -221,7 +221,7 @@ def test_merged_cache_with_singletons_is_full_attention() -> None:
         stats = yui_ext.ClusterStats(torch.ones(HKV, nlist, device=DEV), keys[:, sink : sink + nlist].float(),
                                      torch.zeros(HKV, nlist, D, device=DEV), values[:, sink : sink + nlist].float())
         cache.compact(2, keys.transpose(0, 1), values.transpose(0, 1), stats)
-        out = cache.attend(2, q, n)
+        out = cache.attend(2, q, n, slice(0, 1))
         kf = keys.float().repeat_interleave(H // HKV, 0)
         vf = values.float().repeat_interleave(H // HKV, 0)
         reference = ((q[0].float()[:, None] @ kf.transpose(1, 2)) / math.sqrt(D)).softmax(-1) @ vf
@@ -251,11 +251,11 @@ def test_merge_compaction_matches_bruteforce() -> None:
                 if len(ids) == 0:
                     assert stats.counts[g, c] == 0
                     continue
-                slot_k = controller.merged.k[2][g, sink + c].float()
+                slot_k = controller.merged.k[2][0, g, sink + c].float()
                 assert (slot_k - kv[ids, 0, g].float().mean(0)).abs().max() < 1e-2
                 assert stats.counts[g, c] == len(ids)
-        assert torch.equal(controller.merged.k[2][:, :sink], kv[:sink, 0].transpose(0, 1))
-        assert torch.equal(controller.merged.k[2][:, sink + nlist : sink + nlist + window],
+        assert torch.equal(controller.merged.k[2][0, :, :sink], kv[:sink, 0].transpose(0, 1))
+        assert torch.equal(controller.merged.k[2][0, :, sink + nlist : sink + nlist + window],
                            kv[prompt - window :, 0].transpose(0, 1))  # fmt: skip
         q = torch.randn(1, H, D, dtype=torch.float16, device=DEV)
         qg = q.reshape(HKV, H // HKV, D).float()

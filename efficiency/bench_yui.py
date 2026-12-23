@@ -126,7 +126,7 @@ def controller_storage(controllers: list[Any]) -> dict[str, Any]:
         for name, value in vars(controller).items():
             if name == 'merged' and value is not None:
                 walk([value.k, value.v], 'merged_kv')
-                walk([value.counts, value.var], 'merged_meta')
+                walk([value.bias, value.counts, value.var], 'merged_meta')
             else:
                 walk(value, CATEGORY.get(name, 'other'))
     totals['pinned_bytes'] = sum(abs(b) for b in pinned)

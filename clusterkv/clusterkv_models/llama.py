@@ -549,7 +549,7 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
         self.model._token_budget = token_budget
         self.model._skip_layer = 2
         
-        make_controller = lambda: ClusterKVController(
+        controller_args = dict(
             num_layers=config.num_hidden_layers,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
@@ -565,12 +565,21 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             window=window,
             window_nlist=window_nlist,
             offload=offload,
-            **options,
         )
-        self.model.controller = make_controller()
+        if batch_size > 1 and options.get("merge_weight") is not None:
+            # the merged caches of a batch live in one tensor per layer, so that a step attends for all sequences
+            from clusterkv.clusterkv_utils.yui_ext import MergedCache
+            head_dim = config.hidden_size // config.num_attention_heads
+            options["merged_cache"] = MergedCache(
+                config.num_hidden_layers, config.num_key_value_heads, head_dim, sink, nlist,
+                options.get("merge_window", 64), options.get("max_new_tokens", 1024), options["merge_weight"], dtype,
+                device, batch=batch_size)
+        slot_options = lambda b: dict(options, merge_slot=b) if "merged_cache" in options else options
+        self.model.controller = ClusterKVController(**controller_args, **slot_options(0))
         self.model.controllers = None
         if batch_size > 1:
-            self.model.controllers = [self.model.controller] + [make_controller() for _ in range(batch_size - 1)]
+            self.model.controllers = [self.model.controller] + [
+                ClusterKVController(**controller_args, **slot_options(b)) for b in range(1, batch_size)]
         
         print(f"ClusterKV allocates KV-Cache of {max_seq_len} tokens")
         print(f"Token budget is set to {token_budget}")

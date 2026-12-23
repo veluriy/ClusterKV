@@ -52,18 +52,22 @@ def hf_rope_(rotary_emb: torch.nn.Module, q: Tensor, k: Tensor, start: int, cach
             x.copy_(x * cos + _rotate_half(x) * sin)
 
 
-def llama3_rope_(rope_scaling: dict, rope_theta: float, q: Tensor, k: Tensor, start: int, cache: dict) -> None:
+def llama3_rope_(rope_scaling: dict, rope_theta: float, q: Tensor, k: Tensor, start: int, cache: dict,
+                 same_position: bool = False) -> None:
     """Llama-3.1 RoPE (rope_type llama3) in place on NHD q [L, H, D] and k [L, Hkv, D] at positions start .. start+L-1,
     with FlashInfer's fused kernel (one launch for q and k; the positions of a one-token step are reused across layers).
     ``hf_rope_`` is the same rotation through HF's module (the reference of the tests)."""
     import flashinfer
 
     length = q.shape[0]
-    if cache.get('pos_key') == (start, length):
+    key = (start, length, same_position)  # same_position: one token of each of ``length`` sequences at ``start``
+    if cache.get('pos_key') == key:
         pos = cache['pos']
     else:
         pos = torch.arange(start, start + length, dtype=torch.int32, device=q.device)
-        cache.update(pos_key=(start, length), pos=pos)
+        if same_position:
+            pos = torch.full((length,), start, dtype=torch.int32, device=q.device)
+        cache.update(pos_key=key, pos=pos)
     flashinfer.apply_llama31_rope_pos_ids_inplace(
         q, k, pos, interleave=False, rope_scale=float(rope_scaling['factor']), rope_theta=float(rope_theta),
         low_freq_factor=float(rope_scaling['low_freq_factor']),
@@ -133,10 +137,16 @@ def replacement_output(q: Tensor, o: Tensor, lse: Tensor, controller, layer_idx:
     """Exact output o [1, H, D] with its log-sum-exp lse [H] (FlashInfer's base-2 units) plus one replacement term
     per cluster for the keys the selection dropped: log mass log |c_rest| + q . mu_rest / sqrt(d) (+ v / 2), value the
     mean value of the dropped keys. The boundary cluster, cut by the budget, keeps its selected members exact and is
-    reduced to the dropped ones (its kept members are the tail of the selection, as get_sel_indices writes them)."""
+    reduced to the dropped ones (its kept members are the tail of the selection, as get_sel_indices writes them).
+
+    The whole-cluster terms are batched over the query heads of a KV head (no per-head copy of the statistics); only
+    the boundary cluster of every head gets its own term.
+    """
     stats: ClusterStats = controller.stats[layer_idx]
-    heads, dim = q.shape[1], q.shape[2]
-    groups = controller.num_key_value_groups
+    _, heads, dim = q.shape
+    heads_kv, nlist = stats.counts.shape
+    groups = heads // heads_kv
+    scale = 1 / math.sqrt(dim)
     kv_head = torch.arange(heads, device=q.device) // groups
     sel = controller.sel_token_indices  # [H, T], already offset by the sink
     budget = sel.shape[1]
@@ -144,103 +154,119 @@ def replacement_output(q: Tensor, o: Tensor, lse: Tensor, controller, layer_idx:
     sizes = controller.neigh_c_size.float()
     prefix = sizes.cumsum(-1) - sizes
     kept = (budget - prefix).clamp_min(0).minimum(sizes)
-    rest_sorted = sizes - kept
-    rest = torch.zeros_like(sizes).scatter_(1, order, rest_sorted)  # [H, m] by cluster id
+    partial = (kept > 0) & (kept < sizes)  # the boundary cluster (at most one per head)
+    rest = torch.zeros_like(sizes).scatter_(1, order, torch.where(partial, 0.0, sizes - kept))  # [H, m] by cluster id
+    qf = q[0].float()  # [H, D]
+    qg = qf.view(heads_kv, groups, dim)
+    log_mass = torch.bmm(qg, stats.mean_k.transpose(1, 2)) * scale  # [Hkv, G, m]
+    if with_variance:
+        log_mass += 0.5 * variants.variance_term(qg, stats.var_k, scale)
+    log_mass = log_mass.view(heads, nlist) + torch.where(rest > 0, rest.clamp_min(1).log(), float('-inf'))
 
-    partial = (kept > 0) & (kept < sizes)
     has_boundary = partial.any(-1)  # [H]
-    boundary_prefix = torch.where(has_boundary, (prefix * partial).sum(-1), torch.full_like(prefix[:, 0], budget))
-    boundary = (order * partial).sum(-1)  # cluster id of the boundary (0 if none, masked below)
-    tail = torch.arange(budget, device=q.device)[None] >= boundary_prefix[:, None]  # kept members of the boundary
-    rows = controller.kv_cache[layer_idx][sel.long(), :, 0, kv_head[:, None], :]  # [H, T, 2, D]
-    weight = tail[..., None].float()
-    kept_k = (rows[:, :, 0].float() * weight).sum(1)
-    kept_k2 = (rows[:, :, 0].float().square() * weight).sum(1)
-    kept_v = (rows[:, :, 1].float() * weight).sum(1)
+    boundary_prefix = torch.where(has_boundary, (prefix * partial).sum(-1), float(budget))
+    boundary = (order * partial).sum(-1)  # cluster id of the boundary (0 if none: its term gets weight 0)
+    tail = (torch.arange(budget, device=q.device)[None] >= boundary_prefix[:, None]).float()[:, None]  # [H, 1, T]
+    rows = controller.kv_cache[layer_idx][sel.long(), :, 0, kv_head[:, None], :].float()  # [H, T, 2, D]
+    kept_k = torch.bmm(tail, rows[:, :, 0])[:, 0]  # [H, D]
+    kept_v = torch.bmm(tail, rows[:, :, 1])[:, 0]
+    n_b = stats.counts[kv_head, boundary]  # [H]
+    left = (n_b - (kept * partial).sum(-1)).clamp_min(1)  # dropped members of the boundary
+    old_k = stats.mean_k[kv_head, boundary]  # [H, D]
+    mean_b = (old_k * n_b[:, None] - kept_k) / left[:, None]
+    log_b = (qf * mean_b).sum(-1) * scale + torch.where(has_boundary, left.log(), float('-inf'))
+    if with_variance:
+        kept_k2 = torch.bmm(tail, rows[:, :, 0].square())[:, 0]
+        second = (stats.var_k[kv_head, boundary] + old_k.square()) * n_b[:, None] - kept_k2
+        var_b = torch.where(left[:, None] > 1, (second / left[:, None] - mean_b.square()).clamp_min(0), 0.0)
+        log_b = log_b + 0.5 * (qf.square() * var_b).sum(-1) * scale**2
+    value_b = (stats.mean_v[kv_head, boundary] * n_b[:, None] - kept_v) / left[:, None]
 
-    mean_k = stats.mean_k.index_select(0, kv_head)  # [H, m, D]
-    var_k = stats.var_k.index_select(0, kv_head)
-    mean_v = stats.mean_v.index_select(0, kv_head)
-    counts = stats.counts.index_select(0, kv_head)
-    index = boundary[:, None, None].expand(-1, 1, dim)
-    n_b = counts.gather(1, boundary[:, None])[..., None]  # [H, 1, 1]
-    left = rest.gather(1, boundary[:, None])[..., None]
-    old_k = mean_k.gather(1, index)
-    new_k = (old_k * n_b - kept_k[:, None]) / left.clamp_min(1)
-    second = (var_k.gather(1, index) + old_k.square()) * n_b - kept_k2[:, None]
-    new_var = torch.where(left > 1, (second / left.clamp_min(1) - new_k.square()).clamp_min(0), 0)
-    new_v = (mean_v.gather(1, index) * n_b - kept_v[:, None]) / left.clamp_min(1)
-    use = has_boundary[:, None, None]
-    mean_k = mean_k.scatter(1, index, torch.where(use, new_k, old_k))
-    var_k = var_k.scatter(1, index, torch.where(use, new_var, var_k.gather(1, index)))
-    mean_v = mean_v.scatter(1, index, torch.where(use, new_v, mean_v.gather(1, index)))
-
-    log_mass = variants.replacement_log_mass(
-        q[0][:, None], rest, mean_k, var_k if with_variance else None, 1 / math.sqrt(dim)
-    )[:, 0]  # [H, m]
-    weights = torch.cat([lse.float()[:, None] * LOG2, log_mass], -1).softmax(-1)
-    out = weights[:, :1] * o[0].float() + torch.bmm(weights[:, None, 1:], mean_v)[:, 0]
+    weights = torch.cat([lse.float()[:, None] * LOG2, log_b[:, None], log_mass], -1).softmax(-1)  # [H, 2 + m]
+    out = weights[:, :1] * o[0].float() + weights[:, 1:2] * value_b
+    out = out + torch.bmm(weights[:, 2:].reshape(heads_kv, groups, nlist), stats.mean_v).view(heads, dim)
     return out.to(o.dtype)[None]
 
 
 class MergedCache:
-    """Compact KV of the merge option for the layers >= 2: [sink | one slot per cluster | window | generated].
+    """Compact KV of the merge option for the layers >= 2: [sink | one slot per cluster | window | generated], for
+    ``batch`` sequences (the controllers of a batch share one cache, each its slot), so that a batched decode step
+    attends for all sequences at once.
 
-    Keys and values are HND [Hkv, capacity, D] in the model dtype; a merged slot holds the mean key / value of its
+    Keys and values are [batch, Hkv, capacity, D] in the model dtype; a merged slot holds the mean key / value of its
     cluster and its logit gets log |c| + R(lambda v_c(q), log |c|) (empty clusters -inf); the other slots get no bias.
     """
 
     def __init__(self, num_layers: int, heads_kv: int, dim: int, sink: int, nlist: int, window: int,
-                 max_new_tokens: int, weight: float, dtype: torch.dtype, device: torch.device) -> None:  # fmt: skip
+                 max_new_tokens: int, weight: float, dtype: torch.dtype, device: torch.device,
+                 batch: int = 1) -> None:  # fmt: skip
         self.sink, self.nlist, self.window, self.weight = sink, nlist, window, weight
         self.capacity = sink + nlist + window + max_new_tokens
-        self.k = [None] * num_layers
-        self.v = [None] * num_layers
-        for i in range(2, num_layers):
-            self.k[i] = torch.zeros(heads_kv, self.capacity, dim, dtype=dtype, device=device)
-            self.v[i] = torch.zeros(heads_kv, self.capacity, dim, dtype=dtype, device=device)
-        self.counts: list[Tensor | None] = [None] * num_layers  # [Hkv, m] float32
-        self.var: list[Tensor | None] = [None] * num_layers  # [Hkv, m, D] in the model dtype (lambda > 0)
         self.prefix_len = sink + nlist + window
+        self.k: list[Tensor | None] = [None] * num_layers
+        self.v: list[Tensor | None] = [None] * num_layers
+        self.bias: list[Tensor | None] = [None] * num_layers  # [batch, Hkv, 1, capacity]: log |c| on merged slots
+        self.counts: list[Tensor | None] = [None] * num_layers  # [batch, Hkv, m] float32
+        self.var: list[Tensor | None] = [None] * num_layers  # [batch, Hkv, m, D] in the model dtype (lambda > 0)
+        for i in range(2, num_layers):
+            self.k[i] = torch.zeros(batch, heads_kv, self.capacity, dim, dtype=dtype, device=device)
+            self.v[i] = torch.zeros(batch, heads_kv, self.capacity, dim, dtype=dtype, device=device)
+            self.bias[i] = torch.zeros(batch, heads_kv, 1, self.capacity, dtype=dtype, device=device)
+            self.counts[i] = torch.zeros(batch, heads_kv, nlist, dtype=torch.float32, device=device)
+            if weight != 0:
+                self.var[i] = torch.zeros(batch, heads_kv, nlist, dim, dtype=dtype, device=device)
 
-    def compact(self, layer_idx: int, k: Tensor, v: Tensor, stats: ClusterStats) -> None:
-        """Fill the layer from the prefill k, v (NHD, all prompt tokens) and the statistics of the middle clusters."""
+    def compact(self, layer_idx: int, k: Tensor, v: Tensor, stats: ClusterStats, slot: int = 0) -> None:
+        """Fill one sequence's slot from the prefill k, v (NHD, all prompt tokens) and the middle clusters' stats."""
         sink, nlist, window = self.sink, self.nlist, self.window
         length = k.shape[0]
-        ck, cv = self.k[layer_idx], self.v[layer_idx]
+        ck, cv = self.k[layer_idx][slot], self.v[layer_idx][slot]
         ck[:, :sink] = k[:sink].transpose(0, 1)
         cv[:, :sink] = v[:sink].transpose(0, 1)
         ck[:, sink : sink + nlist] = stats.mean_k.to(ck.dtype)
         cv[:, sink : sink + nlist] = stats.mean_v.to(cv.dtype)
         ck[:, sink + nlist : self.prefix_len] = k[length - window :].transpose(0, 1)
         cv[:, sink + nlist : self.prefix_len] = v[length - window :].transpose(0, 1)
-        self.counts[layer_idx] = stats.counts
+        self.counts[layer_idx][slot] = stats.counts
+        log_size = torch.where(stats.counts > 0, stats.counts.clamp_min(1).log(), float('-inf'))
+        self.bias[layer_idx][slot].zero_()
+        self.bias[layer_idx][slot, :, 0, sink : sink + nlist] = log_size.to(ck.dtype)
         if self.weight != 0:
             limit = torch.finfo(ck.dtype).max
-            self.var[layer_idx] = stats.var_k.clamp_max(limit).to(ck.dtype)
+            self.var[layer_idx][slot] = stats.var_k.clamp_max(limit).to(ck.dtype)
 
-    def append(self, layer_idx: int, position: int, k: Tensor, v: Tensor) -> None:
-        """Write one generated token (k, v [1, Hkv, D]) at slot ``position``."""
-        self.k[layer_idx][:, position] = k[0]
-        self.v[layer_idx][:, position] = v[0]
+    def copy_slot(self, src: int, dst: int) -> None:
+        for tensors in (self.k, self.v, self.bias, self.counts, self.var):
+            for t in tensors:
+                if t is not None:
+                    t[dst] = t[src]
 
-    def attend(self, layer_idx: int, q: Tensor, length: int) -> Tensor:
-        """Decode attention of q [1, H, D] over the first ``length`` slots -> [1, H, D]."""
-        ck, cv = self.k[layer_idx][:, :length], self.v[layer_idx][:, :length]
-        heads_kv, _, dim = ck.shape
+    def append(self, layer_idx: int, position: int, k: Tensor, v: Tensor, slots: slice) -> None:
+        """Write one generated token per sequence (k, v [S, Hkv, D]) at slot ``position``."""
+        self.k[layer_idx][slots, :, position] = k
+        self.v[layer_idx][slots, :, position] = v
+
+    def attend(self, layer_idx: int, q: Tensor, length: int, slots: slice) -> Tensor:
+        """Decode attention of q [S, H, D] (S sequences) over their first ``length`` slots -> [S, H, D]."""
+        ck, cv = self.k[layer_idx][slots, :, :length], self.v[layer_idx][slots, :, :length]
+        seqs, heads_kv, _, dim = ck.shape
         heads = q.shape[1]
-        qg = q.reshape(heads_kv, heads // heads_kv, dim).float()
-        scale = 1 / math.sqrt(dim)
-        logits = torch.bmm(qg, ck.float().transpose(1, 2)) * scale  # [Hkv, G, n]
-        var = self.var[layer_idx].float() if self.var[layer_idx] is not None else None
-        bias = variants.merged_slot_bias(qg, self.counts[layer_idx], var, self.weight, scale)
-        merged = slice(self.sink, self.sink + self.nlist)
-        logits[:, :, merged] += bias
-        out = torch.bmm(logits.softmax(-1), cv.float())  # [Hkv, G, D]
-        return out.reshape(1, heads, dim).to(q.dtype)
+        groups = heads // heads_kv
+        qg = q.reshape(seqs, heads_kv, groups, dim)
+        bias = self.bias[layer_idx][slots, :, :, :length]  # [S, Hkv, 1, n]
+        if self.weight != 0:
+            merged = slice(self.sink, self.sink + self.nlist)
+            counts = self.counts[layer_idx][slots].reshape(seqs * heads_kv, self.nlist)
+            var = self.var[layer_idx][slots].reshape(seqs * heads_kv, self.nlist, dim).float()
+            v = self.weight * variants.variance_term(qg.reshape(seqs * heads_kv, groups, dim), var, 1 / math.sqrt(dim))
+            rem = variants.rem_cgf(v, counts.clamp_min(1).log()[:, None, :])  # [S * Hkv, G, m]
+            bias = bias.expand(-1, -1, groups, -1).clone()
+            bias[..., merged] += rem.reshape(seqs, heads_kv, groups, self.nlist).to(bias.dtype)
+        out = torch.nn.functional.scaled_dot_product_attention(qg, ck, cv, attn_mask=bias)  # [S, Hkv, G, D]
+        return out.reshape(seqs, heads, dim)
 
     def storage(self) -> dict[str, int]:
-        """Bytes held on the GPU: compact KV, and the cluster sizes / variances of the merged slots."""
+        """Bytes held on the GPU: compact KV, and the slot biases / cluster sizes / variances of the merged slots."""
         kv = sum(t.numel() * t.element_size() for t in self.k + self.v if t is not None)
-        meta = sum(t.numel() * t.element_size() for t in self.counts + self.var if t is not None)
+        meta = sum(t.numel() * t.element_size() for t in self.bias + self.counts + self.var if t is not None)
         return {'merged_kv_bytes': kv, 'merged_meta_bytes': meta}
