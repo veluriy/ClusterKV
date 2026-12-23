@@ -25,6 +25,7 @@
 | バッチ B > 1 | `ClusterKVAttention` が `bsz == 1` を要求し、controller もカーネルも 1 系列 | 系列ごとに controller を持つ（`clusterkv_init(batch_size=B)`）。射影と MLP はバッチで、注意・選択・構築は系列ごと。同じ要求 B 個は、バッチ 1 の prefill を `clusterkv_tile()` で複製する（YUI-KV の計測と同じ作り方） |
 | 構築の実時間 | 構築は副ストリームで prefill と重なり、CUDA イベントの区間は待ち時間を含む | `overlap_build=False` で既定のストリームで構築（元はこの設定でデコードが止まっていた：`build_cluster_finish` が None） |
 | k-means の種 | 初期値が種なしの `torch.randint` | `kmeans_seed` |
+| 副ストリームの構築の順序 | 構築の副ストリームが、キーを計算した既定のストリームを待たず、キーのメモリの再利用も止めていない | `wait_stream` と `record_stream`（構築の中身は同じ） |
 | B=8 のオフロード | PyTorch のピン留めの確保が 2 のべき乗に切り上げる（1 層 540 MB が 1 GB）ため、128K×8 で約 256 GB のホストメモリが要る | `pin_exact=True` で `cudaHostRegister` により実寸でピン留め（既定は元のまま） |
 
 - Llama-3.1 の RoPE は、Hugging Face の `LlamaRotaryEmbedding(config=...)`（transformers 4.45.2）の cos/sin を q・k にその場でかけます（prefill は 16K 位置ずつ、デコードは層の間で cos/sin を使い回す）。`rope_scaling` がない（Llama-3）か線形のときは元のカーネルのままです。
