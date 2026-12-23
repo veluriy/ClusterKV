@@ -650,9 +650,13 @@ def forward_cluster_glm(
     return output, kv_cache
 
 MAX_POOL_SIZE = 1*1024**3
+# YUI-KV: the RMM pool (pylibraft's k-means) starts at MAX_POOL_SIZE and grows on demand up to MAX_POOL_LIMIT
+# (None: no limit). Upstream capped it at MAX_POOL_SIZE, which the k-means|| initialization of pylibraft exceeds on
+# ~31K-token prompts with 400 clusters ("Maximum pool size exceeded"); the pool size does not change any result.
+MAX_POOL_LIMIT = None
 def cluster_reset(model):
     if isinstance(model, PreTrainedModel):
-        rmm.reinitialize(pool_allocator=True, initial_pool_size=MAX_POOL_SIZE, maximum_pool_size=MAX_POOL_SIZE)
+        rmm.reinitialize(pool_allocator=True, initial_pool_size=MAX_POOL_SIZE, maximum_pool_size=MAX_POOL_LIMIT)
         torch.cuda.empty_cache()
     for name, module in reversed(model._modules.items()):
         if len(list(module.children())) > 0:

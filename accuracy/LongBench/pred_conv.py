@@ -94,7 +94,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument('--fit_iter', type=int, default=20)
     parser.add_argument('--dist_t', default='cosine')
     parser.add_argument('--kmeans_seed', type=int, default=0)
-    parser.add_argument('--rmm_pool_gib', type=float, default=2.0, help='RMM pool of pylibraft (upstream: 1 GiB)')
+    parser.add_argument('--rmm_pool_gib', type=float, default=1.0, help='initial RMM pool of pylibraft (upstream: 1 GiB)')
+    parser.add_argument('--rmm_pool_limit_gib', type=float, default=None,
+                        help='upper bound of the RMM pool (default: none, the pool grows; upstream: the initial size)')
     # merge
     parser.add_argument('--merge_window', type=int, default=64, help='recent prompt keys kept exact by merge')
     return parser.parse_args(argv)
@@ -195,6 +197,7 @@ def main(argv: list[str] | None = None) -> None:
     rows = [ROWS[name] for name in args.rows.split(',')]
     budgets = [int(b) for b in args.budgets.split(',')]
     cluster_attention.MAX_POOL_SIZE = int(args.rmm_pool_gib * 2**30)
+    cluster_attention.MAX_POOL_LIMIT = None if args.rmm_pool_limit_gib is None else int(args.rmm_pool_limit_gib * 2**30)
     dtype = getattr(torch, args.dtype)
     tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     model = LlamaForCausalLM.from_pretrained(
