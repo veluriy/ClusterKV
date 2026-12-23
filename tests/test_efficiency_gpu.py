@@ -98,6 +98,27 @@ def test_decode_kernel_lse() -> None:
         assert (lse * math.log(2) - logits.logsumexp(-1)).abs().max() < 1e-2, num_rows
 
 
+def test_sparse_decode_reads_rows_by_kv_head() -> None:
+    """Upstream's sparse decode (GQA, GPU-resident): the query heads of KV head g read row g of the [num_heads, E]
+    index (not their own rows), one entry past it (the next row's first), and the current token as the last page."""
+    torch.manual_seed(5)
+    n, entries = 700, 100
+    kv = torch.randn(n, 2, 1, HKV, D, dtype=torch.float16, device=DEV)
+    q = torch.randn(1, H, D, dtype=torch.float16, device=DEV)
+    rows = torch.stack([torch.randperm(n - 1, device=DEV)[:entries] for _ in range(H)]).int()
+    indptr = torch.tensor([0, entries + 1], dtype=torch.int32, device=DEV)  # as upstream: entries + the last page
+    handler = BatchDecodeWithPagedKVCacheWrapper('NHD')
+    handler.begin_forward(indptr, H, HKV, D, 1, torch.float16)
+    o = torch.empty_like(q)
+    handler.forward(q, o, kv, rows, indptr, 1, n - 1)
+    handler.end_forward()
+    for h in range(H):
+        g = h // (H // HKV)
+        index = rows[g].long().tolist() + [rows[g + 1, 0].item(), n - 1]
+        logits = (q[0, h].float() @ kv[index, 0, 0, g].float().T) / math.sqrt(D)
+        assert (o[0, h].float() - logits.softmax(-1) @ kv[index, 1, 0, g].float()).abs().max() < 5e-3
+
+
 def tiny_controller(prompt: int, budget: int, nlist: int, **options: object) -> tuple[ClusterKVController, torch.Tensor]:
     """A 3-layer controller whose layer 2 holds a random prompt (built index); returns it and the prompt's NHD KV."""
     torch.manual_seed(2)
