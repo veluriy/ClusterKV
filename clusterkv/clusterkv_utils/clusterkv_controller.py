@@ -364,6 +364,7 @@ class ClusterKVController:
 			self.offload_events[layer_idx].record(self.offload_stream)
 	def copy_from(self, other: "ClusterKVController") -> None:
 		"""Make this controller a copy of ``other`` after its prefill (batched decoding of identical requests)."""
+		torch.cuda.synchronize()  # the prefill's host copies (offload) run asynchronously on the offload stream
 		def copy(dst, src):
 			if isinstance(src, torch.Tensor):
 				if isinstance(dst, torch.Tensor) and dst.shape == src.shape and dst.device == src.device:
