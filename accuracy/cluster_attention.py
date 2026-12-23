@@ -21,6 +21,7 @@ import rmm
 # torch.set_printoptions(profile="full")
 
 from clusterkv._clusterkv_knl import search_indices
+from clusterkv import variants
 from .cluster_cache_simulator import CacheSimulator
 
 # Use this function as the metadata only has 2-dim
@@ -100,12 +101,25 @@ def stat_topk(layer_id, indices, q, prefill_keys, name):
 def cluster_attn_out(query_states, key_states, value_states, attention_mask, prompt_len,
                     key_centroids, cluster_key_indices, cluster_key_size, cluster_key_size_ps,
                     num_key_value_groups, layer_id, token_budget, sink, head_sel, 
-                    cluster_cache, topk_stat=False, cluster_params=None):
+                    cluster_cache, topk_stat=False, cluster_params=None,
+                    score_variance=None, replacement=None):
+    """Attention of one decode step over the sink, the keys of the selected clusters and the generated keys.
+
+    YUI-KV options (both None by default, which is the upstream computation):
+    score_variance: (num_heads, nlist, head_dim) per-dimension variances of the clusters; the cluster score becomes
+        q . c / sqrt(d) + (1 / 2d) sum_j q_j^2 sigma_cj^2 (``variants.variance_score``) instead of q . c.
+    replacement: a ``Replacement``; the prefill keys the selection drops are added to the softmax, one term per
+        cluster (Multipole Attention's centroid replacement).
+    """
     bsz, num_kv_heads, kv_seq_len, head_dim = key_states.shape
     _, num_heads, q_len, _ = query_states.shape
     hidden_size = num_heads * head_dim
 	# c_dist: (1, num_heads, 1, nlist)
     c_dist = torch.matmul(query_states, key_centroids.transpose(2, 3))
+    if score_variance is not None:
+        scale = 1 / math.sqrt(head_dim)
+        c_dist = c_dist.float() * scale \
+            + 0.5 * variants.variance_term(query_states[0], score_variance, scale).unsqueeze(0)
     _, c_neighbor = torch.sort(c_dist, dim=-1, descending=True)
     # (num_heads, nlist)
     c_neighbor = c_neighbor.squeeze(0).squeeze(-2)
@@ -176,6 +190,8 @@ def cluster_attn_out(query_states, key_states, value_states, attention_mask, pro
             assert False
     
     sel_key_indices = sel_key_indices.unsqueeze(0)
+    # positions in the clustered keys (after the sink) of the selected keys, for the replacement
+    sel_rows = sel_key_indices[0].clone() if replacement is not None else None
     sel_key_indices += sink
     sel_key_indices[sel_key_indices > kv_seq_len] = kv_seq_len
 
@@ -217,9 +233,20 @@ def cluster_attn_out(query_states, key_states, value_states, attention_mask, pro
         causal_mask = attention_mask[:, :, :, : sel_key_states.shape[-2]]
         attn_weights = attn_weights + causal_mask
 
-    attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
-    # attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
-    attn_output = torch.matmul(attn_weights, sel_value_states)
+    if replacement is None:
+        attn_weights = nn.functional.softmax(attn_weights, dim=-1, dtype=torch.float32).to(query_states.dtype)
+        # attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
+        attn_output = torch.matmul(attn_weights, sel_value_states)
+    else:
+        num_exact = sel_key_states.shape[-2] - sink - (kv_seq_len - prompt_len)
+        log_mass, rest_values = replacement.terms(
+            query_states[0], sel_rows, sel_key_states[0, :, sink:sink + num_exact],
+            sel_value_states[0, :, sink:sink + num_exact], 1 / math.sqrt(head_dim))
+        weights = torch.cat([attn_weights.float(), log_mass.unsqueeze(0)], dim=-1).softmax(dim=-1)
+        num_rows = sel_key_states.shape[-2]
+        attn_output = torch.matmul(weights[..., :num_rows].to(query_states.dtype), sel_value_states).float() \
+            + torch.matmul(weights[..., num_rows:], rest_values.unsqueeze(0))
+        attn_output = attn_output.to(query_states.dtype)
 
     if attn_output.size() != (bsz, num_heads, q_len, head_dim):
         raise ValueError(
@@ -230,6 +257,104 @@ def cluster_attn_out(query_states, key_states, value_states, attention_mask, pro
     attn_output = attn_output.transpose(1, 2).contiguous()
     attn_output = attn_output.reshape(bsz, q_len, hidden_size)
     return attn_output
+
+class ClusterStats:
+    """Per-KV-head statistics of the clusters of the prefill keys after the sink (YUI-KV options).
+
+    labels (num_kv_heads, n): cluster of every clustered key; counts (num_kv_heads, nlist); key_sum, key_sq and
+    value_sum (num_kv_heads, nlist, head_dim), float32.
+    """
+
+    def __init__(self, keys: torch.Tensor, values: torch.Tensor, cluster_key_indices: torch.Tensor,
+                 cluster_key_ptr: torch.Tensor, nlist: int) -> None:
+        num_kv_heads, n, _ = keys.shape
+        # cluster_key_ptr is repeated to the query heads unless gqa_policy is set (repeat_metadata)
+        ptr = cluster_key_ptr.view(num_kv_heads, -1, n)[:, 0].long()
+        self.labels = torch.empty_like(ptr).scatter_(1, cluster_key_indices, ptr)
+        self.nlist = nlist
+        self.counts, self.key_sum, self.key_sq = variants.member_sums(keys, self.labels, nlist)
+        _, self.value_sum, _ = variants.member_sums(values, self.labels, nlist)
+        self._head_variance = None
+
+    def head_variance(self, num_heads: int) -> torch.Tensor:
+        """Per-dimension key variances (num_heads, nlist, head_dim), repeated to the query heads."""
+        if self._head_variance is None:
+            variance = variants.moments(self.counts, self.key_sum, self.key_sq)[1]
+            self._head_variance = variance.repeat_interleave(num_heads // variance.shape[0], dim=0)
+        return self._head_variance
+
+
+class Replacement:
+    """Multipole Attention's replacement: the clustered keys a query head did not select stay in its softmax as one
+    term per cluster, log mass log |rest| + q . mean_rest / sqrt(d) (+ v / 2 with ``variance``) on the mean value
+    of those keys. A cluster the selection cut (truncated) keeps only its dropped keys in the term."""
+
+    def __init__(self, stats: ClusterStats, num_heads: int, variance: bool) -> None:
+        self.stats = stats
+        self.variance = variance
+        groups = num_heads // stats.counts.shape[0]
+        self.kv_of_head = torch.arange(num_heads, device=stats.counts.device) // groups
+
+    def terms(self, q: torch.Tensor, sel_rows: torch.Tensor, sel_keys: torch.Tensor, sel_values: torch.Tensor,
+              scale: float) -> Tuple[torch.Tensor, torch.Tensor]:
+        """q (H, 1, d); sel_rows (H, b) positions of the selected keys among the clustered ones; sel_keys and
+        sel_values (H, b, d). Returns the log masses (H, 1, nlist) and the mean values (H, nlist, d)."""
+        stats, kv = self.stats, self.kv_of_head
+        labels = stats.labels[kv].gather(1, sel_rows)
+        sel_counts, sel_key_sum, sel_key_sq = variants.member_sums(sel_keys, labels, stats.nlist)
+        _, sel_value_sum, _ = variants.member_sums(sel_values, labels, stats.nlist)
+        counts = stats.counts[kv] - sel_counts
+        mean, variance = variants.moments(counts, stats.key_sum[kv] - sel_key_sum, stats.key_sq[kv] - sel_key_sq)
+        values = (stats.value_sum[kv] - sel_value_sum) / counts.clamp_min(1)[..., None]
+        log_mass = variants.replacement_log_mass(q, counts, mean, variance if self.variance else None, scale)
+        return log_mass, values
+
+
+class MergedSlots:
+    """merge: every cluster of the clustered keys outside the recent window becomes one slot (mean key, mean
+    value) whose logit gets log |c| (+ R(lambda v_c(q), log |c|) with the variance weight lambda > 0).
+    Keys, values and variances are kept in the KV dtype, counts in float32."""
+
+    def __init__(self, keys: torch.Tensor, values: torch.Tensor, stats: ClusterStats, window: int) -> None:
+        inner = keys.shape[1] - window
+        assert inner > 0, "merge needs more clustered keys than the window"
+        labels = stats.labels[:, :inner]
+        self.counts, key_sum, key_sq = variants.member_sums(keys[:, :inner], labels, stats.nlist)
+        _, value_sum, _ = variants.member_sums(values[:, :inner], labels, stats.nlist)
+        mean, variance = variants.moments(self.counts, key_sum, key_sq)
+        self.keys = mean.to(keys.dtype)
+        self.values = (value_sum / self.counts.clamp_min(1)[..., None]).to(values.dtype)
+        self.variance = variance.clamp_max(torch.finfo(keys.dtype).max).to(keys.dtype)
+
+    def kv_bytes(self, weight: float) -> int:
+        """Bytes of the slots of one layer: keys and values, log |c| in float32, the variances if weight > 0."""
+        size = self.keys.numel() * self.keys.element_size() * 2 + self.counts.numel() * 4
+        return size + (self.variance.numel() * self.variance.element_size() if weight > 0 else 0)
+
+
+def merged_attn_out(query_states: torch.Tensor, key_states: torch.Tensor, value_states: torch.Tensor,
+                    slots: MergedSlots, prompt_len: int, sink: int, window: int, weight: float) -> torch.Tensor:
+    """Attention of one decode step over [sink | merged slots | recent window | generated] (merge).
+
+    query_states (1, H, 1, d); key_states / value_states (1, H_kv, kv_len, d) after the cache update."""
+    _, num_heads, q_len, head_dim = query_states.shape
+    groups = num_heads // key_states.shape[1]
+    scale = 1 / math.sqrt(head_dim)
+
+    def rows(states: torch.Tensor, merged: torch.Tensor) -> torch.Tensor:
+        return torch.cat([states[:, :, :sink], merged.unsqueeze(0), states[:, :, prompt_len - window:]], dim=2)
+
+    keys = repeat_kv(rows(key_states, slots.keys), groups)
+    values = repeat_kv(rows(value_states, slots.values), groups)
+    logits = torch.matmul(query_states, keys.transpose(2, 3)).float() * scale
+    kv = torch.arange(num_heads, device=query_states.device) // groups
+    bias = variants.merged_slot_bias(query_states[0], slots.counts[kv], slots.variance[kv].float(), weight, scale)
+    nlist = slots.counts.shape[1]
+    logits[..., sink:sink + nlist] += bias.unsqueeze(0)
+    weights = logits.softmax(dim=-1).to(query_states.dtype)
+    attn_output = torch.matmul(weights, values)
+    return attn_output.transpose(1, 2).reshape(1, q_len, num_heads * head_dim)
+
 
 def forward_cluster(
     self,
@@ -272,6 +397,20 @@ def forward_cluster(
         self.cluster_key_ptr, self.cluster_key_size, self.cluster_key_size_ps = \
 		build_cluster(prefill_key, self.nlist, self.balance, self.cluster_params,
                     self.num_key_value_groups, self.gqa_policy)
+    # YUI-KV options (module attributes; absent or default = upstream): cluster_score 'variance', replacement
+    # 'mp' / 'mpvar', compress 'merge' with merge_weight (lambda) and merge_window
+    score = getattr(self, 'cluster_score', 'centroid')
+    replace = getattr(self, 'replacement', None)
+    compress = getattr(self, 'compress', None)
+    if (score != 'centroid' or replace is not None or compress is not None) \
+            and getattr(self, 'cluster_stats', None) is None:
+        cache_k, cache_v = past_key_value[self.layer_id]
+        self.cluster_stats = ClusterStats(cache_k[0, :, sink:self.prompt_len], cache_v[0, :, sink:self.prompt_len],
+                                          self.cluster_key_indices, self.cluster_key_ptr, self.nlist)
+    if compress == 'merge' and getattr(self, 'merged_slots', None) is None:
+        cache_k, cache_v = past_key_value[self.layer_id]
+        self.merged_slots = MergedSlots(cache_k[0, :, sink:self.prompt_len], cache_v[0, :, sink:self.prompt_len],
+                                        self.cluster_stats, self.merge_window)
 
     query_states = (
         self.q_proj(hidden_states)
@@ -302,16 +441,28 @@ def forward_cluster(
         # reuse k, v, self_attention
         key_states, value_states = past_key_value.update(key_states, value_states, self.layer_id)
 
+    if compress == 'merge':
+        assert attention_mask is None and q_len == 1
+        attn_output = merged_attn_out(query_states, key_states, value_states, self.merged_slots, self.prompt_len,
+                                      sink, self.merge_window, self.merge_weight)
+        return self.o_proj(attn_output), None, past_key_value
+
     key_states = repeat_kv(key_states, self.num_key_value_groups)
     value_states = repeat_kv(value_states, self.num_key_value_groups)
 
+    score_variance = self.cluster_stats.head_variance(self.num_heads) if score == 'variance' else None
+    replacement = None
+    if replace is not None:
+        assert self.head_sel == "truc" and q_len == 1
+        replacement = Replacement(self.cluster_stats, self.num_heads, variance=replace == 'mpvar')
     token_budget = min(self.prompt_len, self.token_budget)
     attn_output = cluster_attn_out(
         query_states, key_states, value_states, attention_mask, 
         self.prompt_len, self.key_centroids, self.cluster_key_indices, 
         self.cluster_key_size, self.cluster_key_size_ps,
         self.num_key_value_groups, self.layer_id, token_budget, 
-        sink, self.head_sel, self.cluster_cache, self.topk_stat, self.cluster_params
+        sink, self.head_sel, self.cluster_cache, self.topk_stat, self.cluster_params,
+        score_variance=score_variance, replacement=replacement
     )
     attn_output = self.o_proj(attn_output)
 
@@ -511,6 +662,8 @@ def cluster_reset(model):
         module.cluster_key_ptr = None
         module.cluster_key_size = None
         module.cluster_key_size_ps = None
+        module.cluster_stats = None  # YUI-KV options
+        module.merged_slots = None
 
 def apply_cluster_config(module, args):
     nlist = args.nlist
@@ -524,5 +677,7 @@ def apply_cluster_config(module, args):
         n_lists=nlist, metric='inner_product', kmeans_n_iters=args.fit_iter,
         kmeans_trainset_fraction=1, add_data_on_build=False)
     else:
+        seed = getattr(args, "kmeans_seed", None)  # YUI-KV: a fixed seed for the k-means initialization
         module.cluster_params = KMeansParams(
-            n_clusters=nlist, max_iter=args.fit_iter, metric=args.dist_t)
+            n_clusters=nlist, max_iter=args.fit_iter, metric=args.dist_t,
+            **({} if seed is None else {"seed": seed}))
