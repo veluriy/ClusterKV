@@ -247,7 +247,7 @@ class ClusterKVAttention(nn.Module):
             return attn_output
         position = merged.prefix_len + controller.generated_len - 1
         merged.append(self.layer_idx, position, key_states, value_states)
-        return merged.attend(self.layer_idx, query_states, position + 1)[0]
+        return merged.attend(self.layer_idx, query_states, position + 1)  # [1, H, D]
 
     def _output(self, attn_output, bsz, q_len, output_attentions, past_key_value):
         if bsz == 1:
