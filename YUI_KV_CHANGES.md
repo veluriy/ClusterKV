@@ -23,7 +23,7 @@
 | Llama-3.1 の RoPE | `_init_rope` が `rope_scaling["type"]` を読み、`rope_type: llama3` の設定で止まる（RoPE のカーネルも線形の補正しか知らない） | `ClusterKVAttention._init_rope`、`yui_ext.llama3_rope_` |
 | 128K の prefill | `LlamaModel` が P×P の因果マスク（128K で 32 GB）を作る（注意は読まない）。MLP の中間（3×P×14336）も載らない | `LlamaModel.forward`（マスクを作らない）、`LlamaMLP.forward`（16K 位置ずつ） |
 | バッチの RMSNorm | RMSNorm のカーネルが `[batch, seq, hidden]` の `size(1)` 行しか正規化せず、2 系列目以降の出力が未初期化のまま（バッチでは途中の層から NaN） | `clusterkv.utils.rms_norm_forward`（バッチを 1 系列の `batch × seq` 行として渡す） |
-| バッチ B > 1 | `ClusterKVAttention` が `bsz == 1` を要求し、controller もカーネルも 1 系列 | 系列ごとに controller を持つ（`clusterkv_init(batch_size=B)`）。射影と MLP はバッチで、注意・選択・構築は系列ごと。同じ要求 B 個は、バッチ 1 の prefill を `clusterkv_tile()` で複製する（YUI-KV の計測と同じ作り方） |
+| バッチ B > 1 | `ClusterKVAttention` が `bsz == 1` を要求し、controller もカーネルも 1 系列 | 系列ごとに controller を持つ（`clusterkv_init(batch_size=B)`）。射影と MLP はバッチで、注意・選択・構築は系列ごと（元のカーネルが 1 系列用のため）。圧縮の層だけは全系列の統合スロットを 1 つのテンソルに持ち、1 回の SDPA で全系列の注意を計算する。同じ要求 B 個は、バッチ 1 の prefill を `clusterkv_tile()` で複製する（YUI-KV の計測と同じ作り方。オフロードのホストへのコピーを待ってから複製） |
 | 構築の実時間 | 構築は副ストリームで prefill と重なり、CUDA イベントの区間は待ち時間を含む | `overlap_build=False` で既定のストリームで構築（元はこの設定でデコードが止まっていた：`build_cluster_finish` が None） |
 | k-means の種 | 初期値が種なしの `torch.randint` | `kmeans_seed` |
 | 副ストリームの構築の順序 | 構築の副ストリームが、キーを計算した既定のストリームを待たず、キーのメモリの再利用も止めていない | `wait_stream` と `record_stream`（構築の中身は同じ） |
@@ -38,10 +38,11 @@
 |---|---|---|
 | `score` | `'centroid'`（既定）/ `'variance'` | 分散項：選択の順位を $q\cdot c/\sqrt d+\frac{1}{2d}\sum_j q_j^2\sigma_{cj}^2$ で付ける（$c$ は元の重心、$\sigma_c^2$ は最後の割り当てのメンバーの次元ごとの母分散）。並べるのは torch（元のカーネル `get_neigh_c` の代わり）、予算まで詰めて切る `get_sel_indices` は元のまま |
 | `replace` | `None`（既定）/ `'mp'` / `'mpvar'` | Multipole Attention の置き換え：厳密な部分（元のカーネル）の出力と log-sum-exp に、クエリヘッドごとに選ばれなかったキーをクラスタごとに 1 項（質量 $\lvert c_{\rm rest}\rvert e^{q\cdot\mu_{\rm rest}/\sqrt d}$、バリューは落ちたキーの平均）として足す。予算で切られた境界のクラスタは落ちた分だけ（選ばれたメンバーの和を引いて求める）。`'mpvar'` は質量の対数に $v/2$ も足す。GPU 常駐のときだけ |
-| `merge_weight` | `None`（既定）/ $\lambda$ | 圧縮：先頭 2 層を除く各層で、prefill の注意（FlashInfer の単一系列 prefill）を計算した直後に、`[sink | 統合スロット（nlist 個）| 直近の窓]` の小さなキャッシュに作り直し、全長の KV は持たない。統合スロットは平均キー・平均バリューで、ロジットに $\log\lvert c\rvert+R(\lambda v_c(q),\log\lvert c\rvert)$。デコードはこのスロットと生成トークンへの注意（torch の GQA の行列積） |
+| `merge_weight` | `None`（既定）/ $\lambda$ | 圧縮：先頭 2 層を除く各層で、prefill の注意（FlashInfer の単一系列 prefill）を計算した直後に、`[sink | 統合スロット（nlist 個）| 直近の窓]` の小さなキャッシュに作り直し、全長の KV は持たない。統合スロットは平均キー・平均バリューで、ロジットに $\log\lvert c\rvert+R(\lambda v_c(q),\log\lvert c\rvert)$。デコードはこのスロットと生成トークンへの注意（PyTorch の SDPA にスロットごとのバイアスを渡す。$\lambda>0$ ではクエリごとの REM の項を足す） |
 | `merge_window` | 既定 64 | 圧縮で厳密に残す直近のプロンプトのキー。クラスタは `[sink, P − 窓)` のキーで作る |
 
 - 厳密な部分の log-sum-exp のため、デコードのカーネルに `forward_with_lse` を足しました（カーネルは渡されれば書く作りで、元は `nullptr` を渡していた）。値は FlashInfer と同じ 2 を底とする単位で、$\ln 2$ をかけて使います。
+- 置き換えの項は、クラスタ全体の項を KV ヘッドごとに 1 回の行列積で求め、予算で切られた境界のクラスタだけをヘッドごとに別の項にします（境界の選ばれたメンバーは選択の末尾にあるので、選んだ行のキー・バリューを集めて引く）。融合カーネルではなく torch の演算です。
 - クラスタの統計量（メンバーの数・キーの平均と次元ごとの分散・バリューの平均）は `build_cluster` の最後の割り当てから `yui_ext.cluster_stats`（16K キーずつ）で求めます。
 
 ### 元のデコードの行の数え方（既定は元のまま。`exact_rows=True` で 1 回ずつ）
