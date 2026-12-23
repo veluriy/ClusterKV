@@ -1,11 +1,9 @@
 cmake_minimum_required(VERSION 3.26.4)  # Specify your minimum CMake version
 
-set(CMAKE_C_COMPILER "/usr/bin/gcc-11")
-set(CMAKE_CXX_COMPILER "/usr/bin/g++-11")
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_ARCHITECTURES 89)
+set(CMAKE_CUDA_ARCHITECTURES "80;86;89")
 
 # ------------- configure rapids-cmake --------------#
 include(${CMAKE_SOURCE_DIR}/cmake/fetch_rapids.cmake)
