@@ -10,7 +10,9 @@ from transformers.models.llama.configuration_llama import LlamaConfig
 from transformers.models.llama.modeling_llama import LlamaRotaryEmbedding
 
 from clusterkv.clusterkv_utils import ClusterKVController, build_cluster, append_kv, prefill_forward, decode_sparse_attn, update_sel_indices
+from clusterkv.clusterkv_utils import yui_ext
 import clusterkv.utils
+import flashinfer
 
 class ClusterKVAttention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
@@ -40,14 +42,18 @@ class ClusterKVAttention(nn.Module):
 
     def _init_rope(self):
         # rope_theta is default to 1e4, as set in RoPE kernel API.
+        self.hf_rope = None  # YUI-KV: RoPE types the kernel lacks (Llama-3.1's llama3) go through HF's module
         if self.config.rope_scaling is None:
             self.rotary_emb = LlamaRotaryEmbedding(self.head_dim, max_position_embeddings=self.max_position_embeddings)
             self.rope_scale = 1.0
         else:
-            scaling_type = self.config.rope_scaling["type"]
+            scaling_type = self.config.rope_scaling.get("type", self.config.rope_scaling.get("rope_type"))
             if scaling_type == "linear":
                 # support for Longchat-v1.5.
                 self.rope_scale = self.config.rope_scaling["factor"]
+            elif scaling_type == "llama3":
+                self.hf_rope = LlamaRotaryEmbedding(config=self.config)
+                self.rope_scale = 1.0
             else:
                 raise ValueError(f"Unknown RoPE scaling type {scaling_type}")
 
@@ -66,7 +72,8 @@ class ClusterKVAttention(nn.Module):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
-        assert bsz == 1, "ClusterKVAttention only supports batch size 1."
+        controllers = controller if isinstance(controller, (list, tuple)) else [controller]
+        assert bsz == len(controllers), "ClusterKVAttention needs one controller per sequence of the batch."
         assert hasattr(self, 'layer_idx'), "ClusterKVAttention requires layer_idx to inference."
 
         if self.pretraining_tp > 1:
@@ -79,18 +86,37 @@ class ClusterKVAttention(nn.Module):
             torch.cuda.nvtx.range_pop()
         
         # Not transposed for Append kv cache NHD layout
-        query_states = query_states.view(q_len, self.num_heads, self.head_dim)
-        key_states = key_states.view(q_len, self.num_key_value_heads, self.head_dim)
-        value_states = value_states.view(q_len, self.num_key_value_heads, self.head_dim)
+        if bsz == 1:
+            attn_output = self._attend(query_states.view(q_len, self.num_heads, self.head_dim),
+                                       key_states.view(q_len, self.num_key_value_heads, self.head_dim),
+                                       value_states.view(q_len, self.num_key_value_heads, self.head_dim),
+                                       controllers[0], q_len)
+        else:  # YUI-KV: batched projections, attention of every sequence with its own controller
+            attn_output = torch.stack([
+                self._attend(query_states[b].reshape(q_len, self.num_heads, self.head_dim),
+                             key_states[b].reshape(q_len, self.num_key_value_heads, self.head_dim).contiguous(),
+                             value_states[b].reshape(q_len, self.num_key_value_heads, self.head_dim).contiguous(),
+                             controllers[b], q_len)
+                for b in range(bsz)])
+        return self._output(attn_output, bsz, q_len, output_attentions, past_key_value)
 
+    def _attend(self, query_states, key_states, value_states, controller, q_len):
+        """Attention of one sequence: NHD q, k, v of its q_len new tokens -> [q_len, num_heads, head_dim]."""
         torch.cuda.nvtx.range_push("RoPE")
         # -q_len as kv_seqlen has been increased in prepare_metadata
-        clusterkv.utils.apply_rope_in_place(
-            query_states, key_states, controller.kv_seqlen - q_len, 
-            rope_scale=self.config.rope_scaling, 
-            rope_theta=self.config.rope_theta, 
-        )
+        if self.hf_rope is not None:
+            yui_ext.hf_rope_(self.hf_rope, query_states, key_states, controller.kv_seqlen - q_len,
+                             controller.rope_cache)
+        else:
+            clusterkv.utils.apply_rope_in_place(
+                query_states, key_states, controller.kv_seqlen - q_len, 
+                rope_scale=self.config.rope_scaling, 
+                rope_theta=self.config.rope_theta, 
+            )
         torch.cuda.nvtx.range_pop()
+
+        if self.layer_idx >= 2 and controller.merge:
+            return self._attend_merged(query_states, key_states, value_states, controller, q_len)
 
         if self.layer_idx >= 2 and not controller.full:
             if q_len > 1:
@@ -100,13 +126,17 @@ class ClusterKVAttention(nn.Module):
                     with torch.cuda.stream(controller.build_cluster_stream):
                         build_cluster(
                             controller, self.layer_idx, key_states[controller.sink:], 0,
-                            controller.nlist, controller.build_cluster_stream
+                            controller.nlist, controller.build_cluster_stream,
+                            values=value_states[controller.sink:] if controller.replace else None,
+                            generator=controller.generator,
                         )
                         controller.build_cluster_events[self.layer_idx].record(controller.build_cluster_stream)
                 else:
                     build_cluster(
                         controller, self.layer_idx, key_states[controller.sink:], 0,
-                        controller.nlist, torch.cuda.default_stream()
+                        controller.nlist, torch.cuda.default_stream(),
+                        values=value_states[controller.sink:] if controller.replace else None,
+                        generator=controller.generator,
                     )
 
         torch.cuda.nvtx.range_push("append_kv")
@@ -122,10 +152,15 @@ class ClusterKVAttention(nn.Module):
             if q_len == 1 and controller.generated_len % controller.window == 0:
                 # appending clustering during decoding
                 append_key_for_cluster = controller.get_app_k_clustering(self.layer_idx)
+                append_value_for_cluster = None
+                if controller.replace:  # YUI-KV: mean values of the new clusters
+                    append_value_for_cluster = controller.kv_cache[self.layer_idx][
+                        controller.kv_seqlen-controller.window: controller.kv_seqlen, 1, 0, ...]
                 build_cluster(
                     controller, self.layer_idx, append_key_for_cluster, 
                     controller.kv_seqlen - controller.sink - controller.window,
-                    controller.window_nlist, torch.cuda.default_stream()
+                    controller.window_nlist, torch.cuda.default_stream(),
+                    values=append_value_for_cluster, generator=controller.generator,
                 )
                 if self.layer_idx >= 2 and controller.offload:
                     controller.offload_window_kv(self.layer_idx)
@@ -183,7 +218,35 @@ class ClusterKVAttention(nn.Module):
                 )
                 torch.cuda.nvtx.range_pop()
 
-        attn_output = attn_output.unsqueeze(0) # unsqueeze the batch dimension
+        return attn_output
+
+    def _attend_merged(self, query_states, key_states, value_states, controller, q_len):
+        """YUI-KV merge (layers >= 2): the prefill attends to the full prompt, then the layer keeps only
+        [sink | one slot per cluster | window]; decode steps attend to those slots and the generated tokens."""
+        merged = controller.merged
+        if q_len > 1:
+            attn_output = flashinfer.single_prefill_with_kv_cache(
+                query_states, key_states, value_states, causal=True, use_fp16_qk_reduction=False)
+            sink, window = controller.sink, merged.window
+            assert q_len > sink + window + controller.nlist, "merge needs a prompt longer than its slots"
+            build_cluster(controller, self.layer_idx, key_states[sink:q_len - window], 0, controller.nlist,
+                          torch.cuda.default_stream(), values=value_states[sink:q_len - window],
+                          generator=controller.generator)
+            merged.compact(self.layer_idx, key_states, value_states, controller.stats[self.layer_idx])
+            # the index is only needed to build the slots
+            controller.centroids[self.layer_idx] = None
+            controller.cluster_size[self.layer_idx] = None
+            controller.cluster_size_ps[self.layer_idx] = None
+            controller.cluster_key_indices[self.layer_idx] = None
+            controller.stats[self.layer_idx] = None
+            return attn_output
+        position = merged.prefix_len + controller.generated_len - 1
+        merged.append(self.layer_idx, position, key_states, value_states)
+        return merged.attend(self.layer_idx, query_states, position + 1)[0]
+
+    def _output(self, attn_output, bsz, q_len, output_attentions, past_key_value):
+        if bsz == 1:
+            attn_output = attn_output.unsqueeze(0) # unsqueeze the batch dimension
         # FlashInfer output is naturally NHD
         # Note that we manully control NHD. Should be more general
         if attn_output.size() != (bsz, q_len, self.num_heads, self.head_dim):
@@ -202,7 +265,6 @@ class ClusterKVAttention(nn.Module):
             attn_output = self.o_proj(attn_output)
         torch.cuda.nvtx.range_pop()
 
-        if not output_attentions:
-            attn_weights = None
+        attn_weights = None
 
         return attn_output, attn_weights, past_key_value

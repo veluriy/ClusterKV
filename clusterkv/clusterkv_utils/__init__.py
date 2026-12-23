@@ -5,6 +5,7 @@ import flashinfer
 import clusterkv._clusterkv_knl as _kernels
 from clusterkv.clusterkv_utils.clusterkv_controller import ClusterKVController
 from clusterkv.clusterkv_utils.decode_wrapper import BatchDecodeWithPagedKVCacheWrapper
+from clusterkv.clusterkv_utils import yui_ext
 
 __all__ = [
     'ClusterKVController',
@@ -142,11 +143,15 @@ def build_cluster(controller: ClusterKVController,
                   keys: torch.Tensor,
                   key_offset: int,
                   nlist: int,
-                  stream: torch.cuda.Stream):
+                  stream: torch.cuda.Stream,
+                  values: Optional[torch.Tensor] = None,
+                  generator: Optional[torch.Generator] = None):
+    """Spherical k-means of keys [n, Hkv, D] (NHD); with the YUI-KV options also the per-cluster statistics
+    (values [n, Hkv, D] for the mean values). ``generator`` seeds the initial centroids (upstream: unseeded)."""
     keys = keys.transpose(0, 1).contiguous()
     num_kv_heads, seq_len, head_dim = keys.shape
     niter = controller.niter
-    init_idx = torch.randint(0, seq_len, (nlist,))
+    init_idx = torch.randint(0, seq_len, (nlist,), generator=generator)
     centroids = keys[:, init_idx, :]                        # [num_kv_heads, nlist, head_dim]
     labels = controller.get_labels(seq_len)                 # [num_kv_heads, seq_len]
     cluster_size = torch.zeros((num_kv_heads, nlist), dtype=torch.int32, device=keys.device)
@@ -165,10 +170,13 @@ def build_cluster(controller: ClusterKVController,
     _kernels.count_labels(labels, cluster_size, controller.max_seq_len, stream.cuda_stream)
     cluster_size_ps = torch.cumsum(cluster_size, dim=-1)
     _, ind = torch.sort(labels)
+    stats = None
+    if controller.needs_stats:
+        stats = yui_ext.cluster_stats(keys, labels[:, :seq_len], nlist, values)
     if key_offset > 0:
         ind += key_offset
     # update metadata in controller
-    controller.update_metadata(layer_idx, centroids, cluster_size, cluster_size_ps, ind)
+    controller.update_metadata(layer_idx, centroids, cluster_size, cluster_size_ps, ind, stats)
 
 
 def check_uniqueness(tensor: torch.Tensor, name: str):
@@ -184,9 +192,12 @@ def update_sel_indices(
     controller: ClusterKVController,
     layer_idx: int,
 ):
-    _kernels.get_neigh_c(q, controller.centroids[layer_idx], 
-                            controller.cluster_size[layer_idx], 
-                            controller.neigh_c, controller.neigh_c_size)
+    if controller.score == "variance":
+        yui_ext.variance_neighbors(q, controller, layer_idx)
+    else:
+        _kernels.get_neigh_c(q, controller.centroids[layer_idx], 
+                                controller.cluster_size[layer_idx], 
+                                controller.neigh_c, controller.neigh_c_size)
 
     _kernels.get_sel_indices(controller.neigh_c, controller.neigh_c_size, 
                                 controller.cluster_size_ps[layer_idx],
@@ -278,6 +289,15 @@ def decode_sparse_attn(
             topk_indices = torch.cat([
                 controller.sink_indices, topk_indices, controller.cur_win_indices
             ], dim=-1)
+
+        if topk_indices is not None and controller.replace is not None:
+            lse = torch.empty(q.shape[0] * q.shape[1], dtype=torch.float32, device=q.device)
+            controller._decode_handler.forward_with_lse(
+                q, o, lse, controller.kv_cache[layer_idx], topk_indices,
+                controller.kv_indptr_for_approx_decode, controller.last_page_len, controller.kv_last_page_idx,
+                rope_scale, rope_theta,
+            )
+            return yui_ext.replacement_output(q, o, lse, controller, layer_idx, controller.replace == "mpvar")
 
         controller._decode_handler.forward(
             q,

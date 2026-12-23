@@ -1,5 +1,6 @@
 from clusterkv.utils.utils import TensorLayout
 from clusterkv.clusterkv_utils.decode_wrapper import BatchDecodeWithPagedKVCacheWrapper
+from clusterkv.clusterkv_utils.yui_ext import ClusterStats, MergedCache
 from transformers.models.llama.modeling_llama import repeat_kv
 
 import torch
@@ -22,8 +23,27 @@ class ClusterKVController:
 		sink,
 		window,
 		window_nlist,
-		offload
+		offload,
+		score: str = "centroid",              # YUI-KV options (YUI_KV_CHANGES.md); the defaults are upstream's behavior
+		replace: Optional[str] = None,        # None, "mp" or "mpvar": replacement of the dropped clusters
+		merge_weight: Optional[float] = None, # None, or the variance weight lambda of the merge compaction
+		merge_window: int = 64,               # merge: last prompt tokens kept exact
+		max_new_tokens: int = 1024,           # merge: room for generated tokens in the compact cache
+		overlap_build: bool = True,           # False: build the clusters on the default stream (timing)
+		kmeans_seed: Optional[int] = None,    # seed of the initial centroids (upstream: unseeded torch.randint)
 	):
+		assert score in ("centroid", "variance"), score
+		assert replace in (None, "mp", "mpvar"), replace
+		assert not (full and (score != "centroid" or replace or merge_weight is not None)), "options need clusters"
+		assert not (offload and (replace or merge_weight is not None)), "replace / merge run without offload"
+		assert not (replace and merge_weight is not None), "merge has no selection to replace"
+		self.score = score
+		self.replace = replace
+		self.merge = merge_weight is not None
+		self.needs_stats = score != "centroid" or replace is not None or self.merge
+		self.stats: List[Optional[ClusterStats]] = [None] * num_layers
+		self.rope_cache: dict = {}
+		self.generator = None if kmeans_seed is None else torch.Generator().manual_seed(kmeans_seed)
 		self.full = full
 		# page_size = 1
 		self.num_layers = num_layers
@@ -43,9 +63,14 @@ class ClusterKVController:
 											dtype=dtype, device=device)
 		self.num_kv_heads_ = num_heads if offload else num_kv_heads
 		kv_cache_size = max_seq_len if not offload else sink + token_budget + window
-		for i in range(num_layers - 2):
-			self.kv_cache[2+i] = torch.empty((kv_cache_size, 2, 1, self.num_kv_heads_, head_dim),
-											dtype=dtype, device=device)
+		if not self.merge:  # merge: the layers >= 2 keep only the compact cache below
+			for i in range(num_layers - 2):
+				self.kv_cache[2+i] = torch.empty((kv_cache_size, 2, 1, self.num_kv_heads_, head_dim),
+												dtype=dtype, device=device)
+		self.merged: Optional[MergedCache] = None
+		if self.merge:
+			self.merged = MergedCache(num_layers, num_kv_heads, head_dim, sink, nlist, merge_window,
+									  max_new_tokens, merge_weight, dtype, device)
 		
 		# ==================================== Offload related ====================================
 		self.default_stream = torch.cuda.default_stream()
@@ -132,10 +157,10 @@ class ClusterKVController:
 
 		self._decode_handler = BatchDecodeWithPagedKVCacheWrapper(kv_layout="NHD")
 
-		self.overlap_build = True
+		self.overlap_build = overlap_build and not self.merge  # merge compacts each layer right after building
 		self.build_cluster_stream = None
 		self.build_cluster_events = [None] * num_layers
-		self.build_cluster_finish = None
+		self.build_cluster_finish = [True] * num_layers  # upstream left None here, which broke the decode
 		if self.overlap_build:
 			self.build_cluster_stream = torch.cuda.Stream(device)
 			self.build_cluster_events = [torch.cuda.Event() for _ in range(num_layers)]
@@ -253,6 +278,8 @@ class ClusterKVController:
 		self.sel_token_indices.fill_(self.max_seq_len+1)
 		self.neigh_c.fill_(0)
 		self.neigh_c_size.fill_(0)
+		self.stats = [None for _ in range(self.num_layers)]
+		self.rope_cache = {}
 		if self.overlap_build:
 			self.build_cluster_stream = torch.cuda.Stream(self.device)
 			self.build_cluster_events = [torch.cuda.Event() for _ in range(self.num_layers)]
@@ -265,8 +292,11 @@ class ClusterKVController:
 		self, layer_idx, 
 		centroids, 							# [num_kv_heads, nlist, head_dim]
 		cluster_size, cluster_size_ps,		# [num_kv_heads, nlist]
-		cluster_key_indices					# [num_kv_heads, seq_len]
+		cluster_key_indices,				# [num_kv_heads, seq_len]
+		stats: Optional[ClusterStats] = None
 	):
+		if stats is not None:
+			self.stats[layer_idx] = stats if self.stats[layer_idx] is None else self.stats[layer_idx].cat(stats)
 		if self.centroids[layer_idx] is None:
 			# first clustering during prefill
 			self.centroids[layer_idx] = centroids
@@ -312,3 +342,31 @@ class ClusterKVController:
 				kv, non_blocking=True
 			)
 			self.offload_events[layer_idx].record(self.offload_stream)
+	def copy_from(self, other: "ClusterKVController") -> None:
+		"""Make this controller a copy of ``other`` after its prefill (batched decoding of identical requests)."""
+		def copy(dst, src):
+			if isinstance(src, torch.Tensor):
+				if isinstance(dst, torch.Tensor) and dst.shape == src.shape and dst.device == src.device:
+					dst.copy_(src)
+					return dst
+				return src.clone()
+			return src
+		for name in ("kv_cache", "kv_cache_cpu", "g2c", "centroids", "cluster_size", "cluster_size_ps",
+					 "cluster_key_indices"):
+			mine, theirs = getattr(self, name), getattr(other, name)
+			setattr(self, name, [copy(a, b) for a, b in zip(mine, theirs)])
+		for name in ("c2g", "is_in_cache", "is_in_topk", "labels", "neigh_c", "neigh_c_size", "sel_token_indices",
+					 "win_indices"):
+			if getattr(other, name) is not None:
+				setattr(self, name, copy(getattr(self, name), getattr(other, name)))
+		self.stats = [None if s is None else ClusterStats(s.counts.clone(), s.mean_k.clone(), s.var_k.clone(),
+						None if s.mean_v is None else s.mean_v.clone()) for s in other.stats]
+		if other.merged is not None:
+			for i in range(2, self.num_layers):
+				self.merged.k[i].copy_(other.merged.k[i])
+				self.merged.v[i].copy_(other.merged.v[i])
+				self.merged.counts[i] = other.merged.counts[i].clone()
+				self.merged.var[i] = None if other.merged.var[i] is None else other.merged.var[i].clone()
+		self.prompt_len, self.kv_seqlen = other.prompt_len, other.kv_seqlen
+		self.build_cluster_finish = [True] * self.num_layers
+		torch.cuda.synchronize()
