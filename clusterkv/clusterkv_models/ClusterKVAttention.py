@@ -123,6 +123,11 @@ class ClusterKVAttention(nn.Module):
                 # build clusters during prefill
                 assert q_len > controller.sink
                 if controller.overlap_build:
+                    # YUI-KV: the side stream reads k / v written on this stream (upstream did not order them),
+                    # and the allocator must not reuse them before the build has read them
+                    controller.build_cluster_stream.wait_stream(torch.cuda.current_stream())
+                    key_states.record_stream(controller.build_cluster_stream)
+                    value_states.record_stream(controller.build_cluster_stream)
                     with torch.cuda.stream(controller.build_cluster_stream):
                         build_cluster(
                             controller, self.layer_idx, key_states[controller.sink:], 0,
