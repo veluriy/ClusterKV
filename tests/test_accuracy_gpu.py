@@ -140,7 +140,9 @@ def test_seeded_kmeans_is_deterministic(setup) -> None:  # noqa: ANN001
     keys = torch.randn(1, 8, 3000, 128, device='cuda', generator=gen)
     first = cluster_attention.build_cluster(keys, NLIST, False, module.cluster_params, 4, None)
     second = cluster_attention.build_cluster(keys, NLIST, False, module.cluster_params, 4, None)
-    assert torch.equal(first[1], second[1]) and torch.equal(first[0], second[0])
+    # identical assignment; the centroids only up to the float32 summation order of raft's atomic centroid update
+    assert torch.equal(first[1], second[1]) and torch.equal(first[3], second[3])
+    assert torch.allclose(first[0], second[0], rtol=0, atol=1e-5)
 
 
 def test_kmeans_runs_at_the_longest_prompts(setup) -> None:  # noqa: ANN001
