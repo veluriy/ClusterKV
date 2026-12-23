@@ -119,16 +119,24 @@ def cluster_stats(keys: Tensor, labels: Tensor, nlist: int, values: Tensor | Non
     return ClusterStats(counts, mean_k, var_k, mean_v)
 
 
-def variance_neighbors(q: Tensor, controller, layer_idx: int) -> None:
-    """Fill controller.neigh_c / neigh_c_size with every query head's clusters in descending variance score.
+GET_NEIGH_C_MAX = 256  # upstream's get_neigh_c sorts in one 256-thread block: clusters beyond 256 are never scored
 
-    q [1, H, D]; the score is q . mu_c / sqrt(d) + (1 / 2d) sum_j q_j^2 sigma_cj^2 with ClusterKV's centroid as mu_c.
+
+def variance_neighbors(q: Tensor, controller, layer_idx: int, variance: bool = True) -> None:
+    """Fill controller.neigh_c / neigh_c_size with every query head's clusters in descending score (exact sort).
+
+    q [1, H, D]; the score is q . mu_c / sqrt(d) (+ (1 / 2d) sum_j q_j^2 sigma_cj^2 with ``variance``), mu_c being
+    ClusterKV's centroid. Without the variance it replaces upstream's kernel when the layer has more than
+    GET_NEIGH_C_MAX clusters (the kernel's order is then wrong; with fewer it is upstream's own, approximate, sort).
     """
     groups = controller.num_key_value_groups
     centroids = controller.centroids[layer_idx]  # [Hkv, m, D]
     heads_kv, nlist, dim = centroids.shape
     qg = q.reshape(heads_kv, groups, dim)
-    score = variants.variance_score(qg, centroids, controller.stats[layer_idx].var_k, 1 / math.sqrt(dim))
+    if variance:
+        score = variants.variance_score(qg, centroids, controller.stats[layer_idx].var_k, 1 / math.sqrt(dim))
+    else:
+        score = torch.matmul(qg.float(), centroids.float().transpose(-1, -2))
     order = score.reshape(heads_kv * groups, nlist).argsort(dim=-1, descending=True)
     sizes = controller.cluster_size[layer_idx].repeat_interleave(groups, 0)
     controller.neigh_c.copy_(order)
