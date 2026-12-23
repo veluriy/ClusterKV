@@ -63,6 +63,18 @@ public:
 				 float rope_scale,
 				 float rope_theta);
 
+	// Forward that also writes the log-sum-exp of every query head (float32 [num_qo_heads]), as FlashInfer does
+	void ForwardWithLse(torch::Tensor q,
+						torch::Tensor o,
+						torch::Tensor lse,
+						torch::Tensor paged_kv_data,
+						torch::Tensor paged_kv_indices,
+						torch::Tensor paged_kv_indptr,
+						unsigned int paged_kv_last_page_len,
+						unsigned int paged_kv_last_page_idx,
+						float rope_scale,
+						float rope_theta);
+
 	template<bool full>
 	void ForwardImpl(torch::Tensor q,
 					torch::Tensor o,
@@ -72,7 +84,8 @@ public:
 					unsigned int paged_kv_last_page_len,
 					unsigned int paged_kv_last_page_idx,
 					float rope_scale,
-					float rope_theta);
+					float rope_theta,
+					float* lse = nullptr);
 private:
 	KMBatchDecodeWithPagedKVCachePyTorchWrapper(unsigned int layout)
 		: kv_layout_(flashinfer::QKVLayout(layout)) { }
