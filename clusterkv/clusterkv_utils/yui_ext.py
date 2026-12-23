@@ -12,6 +12,7 @@ Statistics are float32; shapes are noted as [heads, clusters, head_dim] etc. (NH
 """
 
 import math
+import os
 from dataclasses import dataclass
 
 import torch
@@ -134,7 +135,9 @@ def variance_neighbors(q: Tensor, controller, layer_idx: int) -> None:
     controller.neigh_c_size.copy_(sizes.gather(1, order))
 
 
-def replacement_output(q: Tensor, o: Tensor, lse: Tensor, controller, layer_idx: int, with_variance: bool) -> Tensor:
+def _replacement_core(q: Tensor, o: Tensor, lse: Tensor, sel: Tensor, neigh_c: Tensor, neigh_c_size: Tensor,
+                      kv: Tensor, counts: Tensor, mean_k_all: Tensor, var_k_all: Tensor, mean_v_all: Tensor,
+                      with_variance: bool) -> Tensor:
     """Exact output o [1, H, D] with its log-sum-exp lse [H] (FlashInfer's base-2 units) plus one replacement term
     per cluster for the keys the selection dropped: log mass log |c_rest| + q . mu_rest / sqrt(d) (+ v / 2), value the
     mean value of the dropped keys. The boundary cluster, cut by the budget, keeps its selected members exact and is
@@ -143,50 +146,65 @@ def replacement_output(q: Tensor, o: Tensor, lse: Tensor, controller, layer_idx:
     The whole-cluster terms are batched over the query heads of a KV head (no per-head copy of the statistics); only
     the boundary cluster of every head gets its own term.
     """
-    stats: ClusterStats = controller.stats[layer_idx]
     _, heads, dim = q.shape
-    heads_kv, nlist = stats.counts.shape
+    heads_kv, nlist = counts.shape
     groups = heads // heads_kv
     scale = 1 / math.sqrt(dim)
     kv_head = torch.arange(heads, device=q.device) // groups
-    sel = controller.sel_token_indices  # [H, T], already offset by the sink
-    budget = sel.shape[1]
-    order = controller.neigh_c.long()
-    sizes = controller.neigh_c_size.float()
+    budget = sel.shape[1]  # sel [H, T]: the selected positions, already offset by the sink
+    order = neigh_c.long()
+    sizes = neigh_c_size.float()
     prefix = sizes.cumsum(-1) - sizes
     kept = (budget - prefix).clamp_min(0).minimum(sizes)
     partial = (kept > 0) & (kept < sizes)  # the boundary cluster (at most one per head)
-    rest = torch.zeros_like(sizes).scatter_(1, order, torch.where(partial, 0.0, sizes - kept))  # [H, m] by cluster id
+    rest = torch.zeros_like(sizes).scatter(1, order, torch.where(partial, 0.0, sizes - kept))  # [H, m] by cluster id
     qf = q[0].float()  # [H, D]
     qg = qf.view(heads_kv, groups, dim)
-    log_mass = torch.bmm(qg, stats.mean_k.transpose(1, 2)) * scale  # [Hkv, G, m]
+    log_mass = torch.bmm(qg, mean_k_all.transpose(1, 2)) * scale  # [Hkv, G, m]
     if with_variance:
-        log_mass += 0.5 * variants.variance_term(qg, stats.var_k, scale)
+        log_mass += 0.5 * variants.variance_term(qg, var_k_all, scale)
     log_mass = log_mass.view(heads, nlist) + torch.where(rest > 0, rest.clamp_min(1).log(), float('-inf'))
 
     has_boundary = partial.any(-1)  # [H]
     boundary_prefix = torch.where(has_boundary, (prefix * partial).sum(-1), float(budget))
     boundary = (order * partial).sum(-1)  # cluster id of the boundary (0 if none: its term gets weight 0)
     tail = (torch.arange(budget, device=q.device)[None] >= boundary_prefix[:, None]).float()[:, None]  # [H, 1, T]
-    rows = controller.kv_cache[layer_idx][sel.long(), :, 0, kv_head[:, None], :].float()  # [H, T, 2, D]
+    rows = kv[sel.long(), :, 0, kv_head[:, None], :].float()  # [H, T, 2, D]
     kept_k = torch.bmm(tail, rows[:, :, 0])[:, 0]  # [H, D]
     kept_v = torch.bmm(tail, rows[:, :, 1])[:, 0]
-    n_b = stats.counts[kv_head, boundary]  # [H]
+    n_b = counts[kv_head, boundary]  # [H]
     left = (n_b - (kept * partial).sum(-1)).clamp_min(1)  # dropped members of the boundary
-    old_k = stats.mean_k[kv_head, boundary]  # [H, D]
+    old_k = mean_k_all[kv_head, boundary]  # [H, D]
     mean_b = (old_k * n_b[:, None] - kept_k) / left[:, None]
     log_b = (qf * mean_b).sum(-1) * scale + torch.where(has_boundary, left.log(), float('-inf'))
     if with_variance:
         kept_k2 = torch.bmm(tail, rows[:, :, 0].square())[:, 0]
-        second = (stats.var_k[kv_head, boundary] + old_k.square()) * n_b[:, None] - kept_k2
+        second = (var_k_all[kv_head, boundary] + old_k.square()) * n_b[:, None] - kept_k2
         var_b = torch.where(left[:, None] > 1, (second / left[:, None] - mean_b.square()).clamp_min(0), 0.0)
         log_b = log_b + 0.5 * (qf.square() * var_b).sum(-1) * scale**2
-    value_b = (stats.mean_v[kv_head, boundary] * n_b[:, None] - kept_v) / left[:, None]
+    value_b = (mean_v_all[kv_head, boundary] * n_b[:, None] - kept_v) / left[:, None]
 
     weights = torch.cat([lse.float()[:, None] * LOG2, log_b[:, None], log_mass], -1).softmax(-1)  # [H, 2 + m]
     out = weights[:, :1] * o[0].float() + weights[:, 1:2] * value_b
-    out = out + torch.bmm(weights[:, 2:].reshape(heads_kv, groups, nlist), stats.mean_v).view(heads, dim)
+    out = out + torch.bmm(weights[:, 2:].reshape(heads_kv, groups, nlist), mean_v_all).view(heads, dim)
     return out.to(o.dtype)[None]
+
+
+_COMPILED: dict[bool, object] = {}
+
+
+def replacement_output(q: Tensor, o: Tensor, lse: Tensor, controller, layer_idx: int, with_variance: bool) -> Tensor:
+    """``_replacement_core`` on the controller's selection and statistics of the layer, compiled with torch.compile
+    (one graph per ``with_variance``; about 25 small operations per layer otherwise, which the per-step CPU launch
+    cost dominates). YUI_KV_COMPILE=0 runs it eagerly."""
+    stats: ClusterStats = controller.stats[layer_idx]
+    args = (q, o, lse, controller.sel_token_indices, controller.neigh_c, controller.neigh_c_size,
+            controller.kv_cache[layer_idx], stats.counts, stats.mean_k, stats.var_k, stats.mean_v, with_variance)
+    if os.environ.get('YUI_KV_COMPILE', '1') == '0':
+        return _replacement_core(*args)
+    if with_variance not in _COMPILED:
+        _COMPILED[with_variance] = torch.compile(_replacement_core, dynamic=False)
+    return _COMPILED[with_variance](*args)
 
 
 class MergedCache:
