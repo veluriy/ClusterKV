@@ -170,6 +170,26 @@ def test_variance_zero_orders_like_centroid_score() -> None:
           'top-4 overlap', top.mean().item())
 
 
+def test_more_than_256_clusters_are_sorted_exactly() -> None:
+    """Upstream's get_neigh_c scores only 256 clusters; with more, the selection orders all of them by q . c."""
+    controller, _ = tiny_controller(1200, 64, 400)
+    q = torch.randn(1, H, D, dtype=torch.float16, device=DEV)
+    update_sel_indices(q, controller, 2)
+    scores = torch.einsum('gd,gmd->gm', q[0].float(), controller.centroids[2].float().repeat_interleave(H // HKV, 0))
+    order = controller.neigh_c.long()
+    assert torch.equal(order.sort(-1).values, torch.arange(400, device=DEV).expand(H, -1))  # every cluster once
+    ordered = scores.gather(1, order)
+    assert (ordered[:, 1:] <= ordered[:, :-1] + 1e-3).all()  # descending
+    sizes = controller.cluster_size[2].repeat_interleave(H // HKV, 0)
+    assert torch.equal(controller.neigh_c_size, sizes.gather(1, order))
+    import clusterkv._clusterkv_knl as kernels
+
+    kernel_c, kernel_size = torch.zeros_like(controller.neigh_c), torch.zeros_like(controller.neigh_c_size)
+    kernels.get_neigh_c(q, controller.centroids[2], controller.cluster_size[2], kernel_c, kernel_size)
+    print('upstream get_neigh_c with 400 clusters: distinct ids per head',
+          [len(set(row.tolist())) for row in kernel_c[:4]], 'ids >= 256 present', bool((kernel_c >= 256).any()))
+
+
 def test_replacement_matches_bruteforce() -> None:
     for mode in ('mp', 'mpvar'):
         controller, kv = tiny_controller(600, 64, 16, replace=mode)

@@ -194,6 +194,9 @@ def update_sel_indices(
 ):
     if controller.score == "variance":
         yui_ext.variance_neighbors(q, controller, layer_idx)
+    elif controller.centroids[layer_idx].shape[1] > yui_ext.GET_NEIGH_C_MAX:
+        # YUI-KV: upstream's kernel scores only the first 256 clusters (one 256-thread block per head)
+        yui_ext.variance_neighbors(q, controller, layer_idx, variance=False)
     else:
         _kernels.get_neigh_c(q, controller.centroids[layer_idx], 
                                 controller.cluster_size[layer_idx], 
