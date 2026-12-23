@@ -20,15 +20,16 @@
 
 | 変更 | 元の実装で起きること | 場所 |
 |---|---|---|
-| Llama-3.1 の RoPE | `_init_rope` が `rope_scaling["type"]` を読み、`rope_type: llama3` の設定で止まる（RoPE のカーネルも線形の補正しか知らない） | `ClusterKVAttention._init_rope`、`yui_ext.hf_rope_` |
+| Llama-3.1 の RoPE | `_init_rope` が `rope_scaling["type"]` を読み、`rope_type: llama3` の設定で止まる（RoPE のカーネルも線形の補正しか知らない） | `ClusterKVAttention._init_rope`、`yui_ext.llama3_rope_` |
 | 128K の prefill | `LlamaModel` が P×P の因果マスク（128K で 32 GB）を作る（注意は読まない）。MLP の中間（3×P×14336）も載らない | `LlamaModel.forward`（マスクを作らない）、`LlamaMLP.forward`（16K 位置ずつ） |
+| バッチの RMSNorm | RMSNorm のカーネルが `[batch, seq, hidden]` の `size(1)` 行しか正規化せず、2 系列目以降の出力が未初期化のまま（バッチでは途中の層から NaN） | `clusterkv.utils.rms_norm_forward`（バッチを 1 系列の `batch × seq` 行として渡す） |
 | バッチ B > 1 | `ClusterKVAttention` が `bsz == 1` を要求し、controller もカーネルも 1 系列 | 系列ごとに controller を持つ（`clusterkv_init(batch_size=B)`）。射影と MLP はバッチで、注意・選択・構築は系列ごと。同じ要求 B 個は、バッチ 1 の prefill を `clusterkv_tile()` で複製する（YUI-KV の計測と同じ作り方） |
 | 構築の実時間 | 構築は副ストリームで prefill と重なり、CUDA イベントの区間は待ち時間を含む | `overlap_build=False` で既定のストリームで構築（元はこの設定でデコードが止まっていた：`build_cluster_finish` が None） |
 | k-means の種 | 初期値が種なしの `torch.randint` | `kmeans_seed` |
 | 副ストリームの構築の順序 | 構築の副ストリームが、キーを計算した既定のストリームを待たず、キーのメモリの再利用も止めていない | `wait_stream` と `record_stream`（構築の中身は同じ） |
 | B=8 のオフロード | PyTorch のピン留めの確保が 2 のべき乗に切り上げる（1 層 540 MB が 1 GB）ため、128K×8 で約 256 GB のホストメモリが要る | `pin_exact=True` で `cudaHostRegister` により実寸でピン留め（既定は元のまま） |
 
-- Llama-3.1 の RoPE は、Hugging Face の `LlamaRotaryEmbedding(config=...)`（transformers 4.45.2）の cos/sin を q・k にその場でかけます（prefill は 16K 位置ずつ、デコードは層の間で cos/sin を使い回す）。`rope_scaling` がない（Llama-3）か線形のときは元のカーネルのままです。
+- Llama-3.1 の RoPE は FlashInfer の融合カーネル（`flashinfer.apply_llama31_rope_pos_ids_inplace`、設定の factor・low/high_freq_factor・original_max_position_embeddings を渡す）で q・k にその場でかけます。Hugging Face の `LlamaRotaryEmbedding` で同じ回転をかける `yui_ext.hf_rope_` はテストの参照です（torch の要素ごとの演算では層ごとに十数個のカーネルが起動し、デコード 1 ステップが 3〜4 ms 遅くなったため置き換えた）。`rope_scaling` がない（Llama-3）か線形のときは元のカーネルのままです。
 - カーネルは sm86 向けだけにビルドしています（`TORCH_CUDA_ARCH_LIST=8.6`。A6000・3090 用。A100 で動かすには 8.0 を足して再ビルド）。
 
 ### 選択肢（`ClusterKVController` の引数。`clusterkv_init(**options)` で渡す）
@@ -42,6 +43,14 @@
 
 - 厳密な部分の log-sum-exp のため、デコードのカーネルに `forward_with_lse` を足しました（カーネルは渡されれば書く作りで、元は `nullptr` を渡していた）。値は FlashInfer と同じ 2 を底とする単位で、$\ln 2$ をかけて使います。
 - クラスタの統計量（メンバーの数・キーの平均と次元ごとの分散・バリューの平均）は `build_cluster` の最後の割り当てから `yui_ext.cluster_stats`（16K キーずつ）で求めます。
+
+### 元のデコードの行の数え方（既定は元のまま。`exact_rows=True` で 1 回ずつ）
+
+テスト（`tests/test_efficiency_gpu.py`）と調べた結果、元のデコードには次の性質があります。速度・メモリには影響しませんが、効率の経路の出力は Hugging Face の注意と一致しません（精度は `accuracy/` の経路で測る）。
+
+- カーネルは `indptr[1]` 個のページ（full）または索引の要素（疎な層）を読み、そのあと現在のトークンを「最後のページ」として**もう 1 回**読みます。元は `indptr[1] = kv_seqlen`（full）・`sink + token_budget + 窓`（疎）を渡すので、full でも現在のトークンを 2 回数え、疎な層では窓に入っている現在のトークンを 2 回数えるうえ、各ヘッドの行の 1 つ先の要素（次の行の先頭）も読みます。
+- `exact_rows=True` は full で 1 つ、疎な層で 2 つ少ない `indptr` を渡し、窓から現在のトークンを除きます。Llama-3.1 の短いプロンプトでは、full と「全キーが選ばれる予算の ClusterKV」の 8 ステップの logits が Hugging Face と最大 0.046 の差で一致しました（元の数え方では最大 2.3〜8.8、top-1 はどちらも一致）。
+- 上流の `get_neigh_c`（共有メモリのバイトニックソート）の順序は厳密な降順ではありません。分散項の行は torch の `argsort` で厳密に並べます。
 
 ### 計測（`efficiency/bench_yui.py`）
 
