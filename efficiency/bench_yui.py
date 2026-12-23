@@ -42,6 +42,7 @@ ROWS: dict[str, dict[str, Any]] = {
     'full': {'full': True},
     'clusterkv': {},
     'offload': {'offload': True},
+    'offload_exact': {'offload': True, 'pin_exact': True},  # the same, host KV pinned at its size
     'var': {'score': 'variance'},
     'merge0': {'merge_weight': 0.0},
     'merge1': {'merge_weight': 1.0},
@@ -102,6 +103,7 @@ def controller_storage(controllers: list[Any]) -> dict[str, Any]:
     seen: set[int] = set()
     totals: dict[str, int] = {}
     pinned: list[int] = []
+    exact = {t.data_ptr() for c in controllers for t in getattr(c, '_registered', [])}  # pinned at their size
 
     def walk(obj: Any, key: str) -> None:
         if isinstance(obj, torch.Tensor):
@@ -112,7 +114,7 @@ def controller_storage(controllers: list[Any]) -> dict[str, Any]:
             name = f'{key}_{obj.device.type}_bytes'
             totals[name] = totals.get(name, 0) + storage.nbytes()
             if obj.device.type == 'cpu' and obj.is_pinned():
-                pinned.append(storage.nbytes())
+                pinned.append(-storage.nbytes() if storage.data_ptr() in exact else storage.nbytes())
         elif isinstance(obj, (list, tuple)):
             for item in obj:
                 walk(item, key)
@@ -127,8 +129,9 @@ def controller_storage(controllers: list[Any]) -> dict[str, Any]:
                 walk([value.counts, value.var], 'merged_meta')
             else:
                 walk(value, CATEGORY.get(name, 'other'))
-    totals['pinned_bytes'] = sum(pinned)
-    totals['pinned_reserved_est_bytes'] = sum(2 ** math.ceil(math.log2(b)) for b in pinned)
+    totals['pinned_bytes'] = sum(abs(b) for b in pinned)
+    # PyTorch's pinned allocator rounds every block up to a power of two; cudaHostRegister pins the exact size
+    totals['pinned_reserved_est_bytes'] = sum(-b if b < 0 else 2 ** math.ceil(math.log2(b)) for b in pinned)
     return totals
 
 

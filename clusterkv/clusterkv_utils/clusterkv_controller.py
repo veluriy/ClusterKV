@@ -31,6 +31,8 @@ class ClusterKVController:
 		max_new_tokens: int = 1024,           # merge: room for generated tokens in the compact cache
 		overlap_build: bool = True,           # False: build the clusters on the default stream (timing)
 		kmeans_seed: Optional[int] = None,    # seed of the initial centroids (upstream: unseeded torch.randint)
+		pin_exact: bool = False,              # offload: pin the host KV at its size (cudaHostRegister) instead of
+		                                      # PyTorch's pinned allocator, which rounds every block up to 2^k
 	):
 		assert score in ("centroid", "variance"), score
 		assert replace in (None, "mp", "mpvar"), replace
@@ -87,10 +89,18 @@ class ClusterKVController:
 		self.swap_out_count: Optional[torch.Tensor] = None
 		self.swap_in_count: Optional[torch.Tensor] = None
 		assert not (offload and full), "offload cannot be enabled for full kv"
+		self._registered: List[torch.Tensor] = []
 		if offload:
 			for i in range(num_layers - 2):
-				self.kv_cache_cpu[2+i] = torch.empty((max_seq_len, 2, num_kv_heads, head_dim),
-												dtype=dtype, device="cpu", pin_memory=True)
+				if pin_exact:
+					host = torch.empty((max_seq_len, 2, num_kv_heads, head_dim), dtype=dtype, device="cpu")
+					status = torch.cuda.cudart().cudaHostRegister(host.data_ptr(), host.numel() * host.element_size(), 0)
+					assert int(status) == 0, f"cudaHostRegister failed: {status}"
+					self._registered.append(host)
+					self.kv_cache_cpu[2+i] = host
+				else:
+					self.kv_cache_cpu[2+i] = torch.empty((max_seq_len, 2, num_kv_heads, head_dim),
+													dtype=dtype, device="cpu", pin_memory=True)
 				# init index after prefill, the g do not include sink
 				t_range = torch.arange(0, token_budget-1, dtype=torch.int32, device=device).repeat(num_heads, 1)
 				self.g2c[2+i] = torch.full(
@@ -370,3 +380,7 @@ class ClusterKVController:
 		self.prompt_len, self.kv_seqlen = other.prompt_len, other.kv_seqlen
 		self.build_cluster_finish = [True] * self.num_layers
 		torch.cuda.synchronize()
+
+	def __del__(self) -> None:
+		for host in getattr(self, "_registered", []):
+			torch.cuda.cudart().cudaHostUnregister(host.data_ptr())

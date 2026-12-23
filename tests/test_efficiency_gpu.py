@@ -304,7 +304,8 @@ def test_clusterkv_selecting_every_key_matches_hf(models: tuple[object, object, 
 
 @torch.inference_mode()
 @pytest.mark.parametrize('options', [{}, {'score': 'variance'}, {'replace': 'mp'}, {'merge_weight': 0.0},
-                                     {'merge_weight': 1.0}, {'full': True, 'token_budget': 1024}])  # fmt: skip
+                                     {'merge_weight': 1.0}, {'full': True, 'token_budget': 1024},
+                                     {'offload': True}, {'offload': True, 'pin_exact': True}])  # fmt: skip
 def test_batch_of_identical_requests_matches_batch_one(models: tuple[object, object, torch.Tensor],
                                                        options: dict) -> None:  # fmt: skip
     hf, ckv, ids = models
@@ -326,3 +327,13 @@ def test_options_run_on_llama31(models: tuple[object, object, torch.Tensor], opt
     logits = ckv_steps(ckv, ids, tokens, merge_window=16, **options)[:, 0]
     assert torch.isfinite(logits).all()
     print(options, 'top-1 agreement with HF', (logits.argmax(-1) == reference.argmax(-1)).float().mean().item())
+
+
+@torch.inference_mode()
+def test_exact_pinning_gives_the_same_offload_decode(models: tuple[object, object, torch.Tensor]) -> None:
+    hf, ckv, ids = models
+    _, tokens = hf_steps(hf, ids, 6)
+    rounded = ckv_steps(ckv, ids, tokens, offload=True)
+    exact = ckv_steps(ckv, ids, tokens, offload=True, pin_exact=True)
+    assert torch.equal(rounded, exact)
+    assert ckv.model.controller.kv_cache_cpu[2].is_pinned()
