@@ -61,6 +61,11 @@ def test_hf_rope_llama3_matches_hf_apply() -> None:
     q2, k2 = apply_rotary_pos_emb(q.transpose(0, 1)[None], k.transpose(0, 1)[None], cos, sin)
     assert torch.equal(q1, q2[0].transpose(0, 1))
     assert torch.equal(k1, k2[0].transpose(0, 1))
+    # the fused kernel used by ClusterKVAttention (FlashInfer) gives the same rotation up to fp16 rounding
+    q3, k3 = q.clone(), k.clone()
+    yui_ext.llama3_rope_(config.rope_scaling, config.rope_theta, q3, k3, 20000, {})
+    assert (q3.float() - q1.float()).abs().max() < 1e-2
+    assert (k3.float() - k1.float()).abs().max() < 1e-2
 
 
 def test_decode_kernel_lse() -> None:

@@ -42,7 +42,7 @@ class ClusterKVAttention(nn.Module):
 
     def _init_rope(self):
         # rope_theta is default to 1e4, as set in RoPE kernel API.
-        self.hf_rope = None  # YUI-KV: RoPE types the kernel lacks (Llama-3.1's llama3) go through HF's module
+        self.hf_rope = None  # YUI-KV: Llama-3.1's llama3 RoPE, which the kernel lacks (FlashInfer's fused kernel)
         if self.config.rope_scaling is None:
             self.rotary_emb = LlamaRotaryEmbedding(self.head_dim, max_position_embeddings=self.max_position_embeddings)
             self.rope_scale = 1.0
@@ -105,8 +105,8 @@ class ClusterKVAttention(nn.Module):
         torch.cuda.nvtx.range_push("RoPE")
         # -q_len as kv_seqlen has been increased in prepare_metadata
         if self.hf_rope is not None:
-            yui_ext.hf_rope_(self.hf_rope, query_states, key_states, controller.kv_seqlen - q_len,
-                             controller.rope_cache)
+            yui_ext.llama3_rope_(self.config.rope_scaling, self.config.rope_theta, query_states, key_states,
+                                 controller.kv_seqlen - q_len, controller.rope_cache)
         else:
             clusterkv.utils.apply_rope_in_place(
                 query_states, key_states, controller.kv_seqlen - q_len, 

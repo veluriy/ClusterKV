@@ -52,6 +52,26 @@ def hf_rope_(rotary_emb: torch.nn.Module, q: Tensor, k: Tensor, start: int, cach
             x.copy_(x * cos + _rotate_half(x) * sin)
 
 
+def llama3_rope_(rope_scaling: dict, rope_theta: float, q: Tensor, k: Tensor, start: int, cache: dict) -> None:
+    """Llama-3.1 RoPE (rope_type llama3) in place on NHD q [L, H, D] and k [L, Hkv, D] at positions start .. start+L-1,
+    with FlashInfer's fused kernel (one launch for q and k; the positions of a one-token step are reused across layers).
+    ``hf_rope_`` is the same rotation through HF's module (the reference of the tests)."""
+    import flashinfer
+
+    length = q.shape[0]
+    if cache.get('pos_key') == (start, length):
+        pos = cache['pos']
+    else:
+        pos = torch.arange(start, start + length, dtype=torch.int32, device=q.device)
+        cache.update(pos_key=(start, length), pos=pos)
+    flashinfer.apply_llama31_rope_pos_ids_inplace(
+        q, k, pos, interleave=False, rope_scale=float(rope_scaling['factor']), rope_theta=float(rope_theta),
+        low_freq_factor=float(rope_scaling['low_freq_factor']),
+        high_freq_factor=float(rope_scaling['high_freq_factor']),
+        old_context_len=int(rope_scaling['original_max_position_embeddings']),
+    )
+
+
 @dataclass
 class ClusterStats:
     """Per-cluster statistics of one layer: counts [Hkv, m], mean / variance of keys and mean of values [Hkv, m, D]."""
