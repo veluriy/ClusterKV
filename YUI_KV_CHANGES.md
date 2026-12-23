@@ -27,6 +27,7 @@
 | 構築の実時間 | 構築は副ストリームで prefill と重なり、CUDA イベントの区間は待ち時間を含む | `overlap_build=False` で既定のストリームで構築（元はこの設定でデコードが止まっていた：`build_cluster_finish` が None） |
 | k-means の種 | 初期値が種なしの `torch.randint` | `kmeans_seed` |
 | 副ストリームの構築の順序 | 構築の副ストリームが、キーを計算した既定のストリームを待たず、キーのメモリの再利用も止めていない | `wait_stream` と `record_stream`（構築の中身は同じ） |
+| 256 を超えるクラスタ数 | `get_neigh_c` は 1 ヘッドのクラスタを 256 スレッドの 1 ブロックで採点・整列するので、257 個目以降は採点されず、`neigh_c` のその部分は前の値のまま（精度の経路の既定 400 で測れない） | 層のクラスタが 256 を超えるときは $q\cdot c$ を torch で厳密に並べる（分散項の行と同じ経路から分散を除いたもの）。256 以下は元のカーネルのまま |
 | B=8 のオフロード | PyTorch のピン留めの確保が 2 のべき乗に切り上げる（1 層 540 MB が 1 GB）ため、128K×8 で約 256 GB のホストメモリが要る | `pin_exact=True` で `cudaHostRegister` により実寸でピン留め（既定は元のまま） |
 
 - Llama-3.1 の RoPE は FlashInfer の融合カーネル（`flashinfer.apply_llama31_rope_pos_ids_inplace`、設定の factor・low/high_freq_factor・original_max_position_embeddings を渡す）で q・k にその場でかけます。Hugging Face の `LlamaRotaryEmbedding` で同じ回転をかける `yui_ext.hf_rope_` はテストの参照です（torch の要素ごとの演算では層ごとに十数個のカーネルが起動し、デコード 1 ステップが 3〜4 ms 遅くなったため置き換えた）。`rope_scaling` がない（Llama-3）か線形のときは元のカーネルのままです。
