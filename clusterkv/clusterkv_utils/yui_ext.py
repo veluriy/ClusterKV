@@ -35,6 +35,8 @@ def hf_rope_(rotary_emb: torch.nn.Module, q: Tensor, k: Tensor, start: int, cach
     across layers through ``cache`` (keyed by the position).
     """
     length = q.shape[0]
+    if rotary_emb.inv_freq.device != q.device:  # a non-persistent buffer: created where the model was built
+        rotary_emb.to(q.device)
     for s in range(0, length, chunk):
         e = min(length, s + chunk)
         key = (start + s, e - s)
