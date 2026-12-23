@@ -286,8 +286,11 @@ def decode_sparse_attn(
         )
     else:
         if topk_indices is not None:
+            window = controller.cur_win_indices
+            if controller.exact_rows:  # the current token is read as the last page
+                window = window[:, :-1]
             topk_indices = torch.cat([
-                controller.sink_indices, topk_indices, controller.cur_win_indices
+                controller.sink_indices, topk_indices, window
             ], dim=-1)
 
         if topk_indices is not None and controller.replace is not None:

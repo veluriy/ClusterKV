@@ -33,12 +33,16 @@ class ClusterKVController:
 		kmeans_seed: Optional[int] = None,    # seed of the initial centroids (upstream: unseeded torch.randint)
 		pin_exact: bool = False,              # offload: pin the host KV at its size (cudaHostRegister) instead of
 		                                      # PyTorch's pinned allocator, which rounds every block up to 2^k
+		exact_rows: bool = False,             # decode reads every row once (upstream reads the current token twice,
+		                                      # and one index past each head's row in the sparse layers)
 	):
 		assert score in ("centroid", "variance"), score
 		assert replace in (None, "mp", "mpvar"), replace
 		assert not (full and (score != "centroid" or replace or merge_weight is not None)), "options need clusters"
 		assert not (offload and (replace or merge_weight is not None)), "replace / merge run without offload"
 		assert not (replace and merge_weight is not None), "merge has no selection to replace"
+		assert not (offload and exact_rows), "exact_rows is for the GPU-resident decode"
+		self.exact_rows = exact_rows
 		self.score = score
 		self.replace = replace
 		self.merge = merge_weight is not None
@@ -222,7 +226,13 @@ class ClusterKVController:
 			# decode requests
 			self.infer_token_budget = min(self.sink + self._token_budget, self.kv_seqlen)
 			cur_win_size = 0 if self._token_budget > self.kv_seqlen else self.cur_win_size	# full or no offload
-			self.kv_indptr_for_approx_decode = torch.tensor([0, self.infer_token_budget + cur_win_size], 
+			num_rows = self.infer_token_budget + cur_win_size
+			if self.exact_rows:
+				# the kernel reads num_rows pages (full) or index entries (sparse) and then the current token as the
+				# last page: full reads pages [0, kv_seqlen - 1), sparse reads [sink | selected | window without the
+				# current token]
+				num_rows -= 1 if cur_win_size == 0 else 2
+			self.kv_indptr_for_approx_decode = torch.tensor([0, num_rows], 
 															dtype=torch.int32, device=self.device)
 			self._decode_handler.begin_forward(
 				self.kv_indptr_for_approx_decode,
