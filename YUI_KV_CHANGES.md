@@ -12,10 +12,12 @@
 
 ### Llama-3.1-8B-Instruct
 
-精度の経路は Hugging Face の `LlamaForCausalLM`（transformers 4.45.2）の注意だけを差し替えるもので、ClusterKV のデコードの経路は `LlamaAttention.rotary_emb` を呼びます。4.45.2 ではこれが `rope_type: llama3` の周波数の補正を含むので、コードを変えずに Llama-3.1 を読めます。`tests/test_accuracy_gpu.py` で次を確かめます（revision 0e9e39f、bf16）。
+精度の経路は Hugging Face の `LlamaForCausalLM`（transformers 4.45.2）の注意だけを差し替えるもので、ClusterKV のデコードの経路は `LlamaAttention.rotary_emb` を呼びます。4.45.2 ではこれが `rope_type: llama3` の周波数の補正を含むので、コードを変えずに Llama-3.1 を読めます。`tests/test_accuracy_gpu.py` で次を確かめます（revision 0e9e39f、float32・SDPA）。
 
 - full（`--cluster` なしと同じ）の logits が Hugging Face と完全に一致する。
-- ClusterKV で予算をプロンプト長にする（全キーが選ばれる）と、Hugging Face と top-1 が一致し、logits の差が小さい（注意が FlashAttention-2 から bf16 の行列積に変わる分だけ）。
+- ClusterKV で予算をプロンプト長にする（全キーが選ばれる）と、Hugging Face と top-1 が一致し、logits の差が float32 の丸めの範囲に収まる。分散項・置き換えを付けても同じ。
+
+float32 で確かめるのは、ClusterKV のデコードの経路がキーをクラスタの順に並べて普通の行列積で注意を計算するためです。bf16 では FlashAttention-2 との差が丸めだけでも、このプロンプトで logits の差の平均 0.056・最大 0.76（top-1 は全ステップ一致）になり、バグと丸めを見分けられませんでした。実際の実行（bf16・FlashAttention-2）は `tests/test_pred_conv_gpu.py` で端から端まで通します。
 
 ### 選択肢（`accuracy/cluster_attention.py`）
 
@@ -32,6 +34,7 @@
 - クラスタは元のコードが作るもの（sink の後の全プロンプトキーの k-means）をそのまま使い、統計量（メンバーの数・キーの和・二乗和・バリューの和）はそのラベルから求めます（`ClusterStats`）。
 - `apply_cluster_config` は `args.kmeans_seed` があれば pylibraft の `KMeansParams(seed=...)` に渡します（なければ元のまま）。
 - `cluster_reset` は上の統計量も消します。
+- `cluster_reset` の RMM のプール（pylibraft の k-means が使う）は、`MAX_POOL_SIZE`（1 GiB）から始めて必要なだけ伸びるようにしました（`MAX_POOL_LIMIT`、既定は上限なし）。元は初期値と上限が同じ 1 GiB で、31K トークン近いプロンプト（narrativeqa）では pylibraft の k-means（k-means|| の初期化）が 2 GiB でも `Maximum pool size exceeded` で落ちました。プールの大きさは結果を変えません。`tests/test_accuracy_gpu.py::test_kmeans_runs_at_the_longest_prompts` で、31,500 キー × 8 ヘッド・400 クラスタの k-means が通ることを確かめます。
 
 ### LongBench のハーネス（`accuracy/LongBench/pred_conv.py`、新規）
 
@@ -50,7 +53,7 @@
 | 質問 | 最後の約 100 文字（または `Question:` 以降）を 1 トークンずつデコード経路に流す | 最後の 1 トークンだけをデコード経路に流す（YUI-KV と同じ） |
 | 型 | fp16 | bf16（`--dtype float16` も可） |
 | EOS | tokenizer の EOS だけ | generation_config の EOS も（YUI-KV と同じ） |
-| RMM のプール | 1 GiB | 2 GiB（`--rmm_pool_gib`。結果は変わらない） |
+| RMM のプール | 1 GiB で固定 | 1 GiB から必要なだけ伸びる（`--rmm_pool_gib`・`--rmm_pool_limit_gib`。結果は変わらない） |
 
 ### 予算の数え方（元の実装の性質。変えていない）
 

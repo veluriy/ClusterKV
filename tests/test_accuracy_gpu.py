@@ -7,7 +7,14 @@ LongBench data, for the harness smoke test only).
   logits and top-1 over several decode steps (transformers 4.45 computes Llama-3.1's llama3 RoPE scaling in
   LlamaAttention.rotary_emb, which ClusterKV's decode path calls);
 - the options at that budget: the replacement adds nothing, the variance score selects the same keys;
-- the seeded k-means is deterministic;
+- the seeded k-means is deterministic, and it runs at the longest LongBench prompts (31.5K keys, 400 clusters)
+  with the RMM pool that cluster_reset sets up;
+
+The model runs in float32 with SDPA here. ClusterKV's decode path computes attention with plain matrix products over
+the keys in cluster order, so in bfloat16 it differs from FlashAttention-2 by rounding alone; on this prompt that was
+a mean |logit difference| of 0.056 and a maximum of 0.76 with the same top-1 at every step (job 158013), too loose
+to tell a bug from rounding. In float32 the same comparison is tight. The bf16 run path is exercised end to end by
+tests/test_pred_conv_gpu.py.
 - (tests/test_pred_conv_gpu.py) the LongBench harness runs every row on one sample.
 """
 
@@ -59,7 +66,7 @@ def setup():  # noqa: ANN201
     path = os.environ['LLAMA31_PATH']
     tokenizer = AutoTokenizer.from_pretrained(path)
     model = LlamaForCausalLM.from_pretrained(
-        path, torch_dtype=torch.bfloat16, device_map='cuda', attn_implementation='flash_attention_2'
+        path, torch_dtype=torch.float32, device_map='cuda', attn_implementation='sdpa'
     ).eval()
     assert model.config.rope_scaling['rope_type'] == 'llama3'
     ids = prompt_ids(tokenizer)
@@ -97,21 +104,23 @@ def test_full_matches_huggingface(setup) -> None:  # noqa: ANN001
 
 @pytest.mark.parametrize('row', ['clusterkv', 'clusterkv+var', 'clusterkv+mp', 'clusterkv+var+mpvar'])
 def test_clusterkv_selecting_every_key_matches_huggingface(setup, row: str) -> None:  # noqa: ANN001
-    """With token_budget = prompt length every clustered key is selected: dense attention up to rounding (eager
-    bf16 attention instead of FlashAttention-2), and the replacement has nothing to add."""
+    """With token_budget = prompt length every clustered key is selected: dense attention up to float32 rounding
+    (keys in cluster order, plain matrix products instead of SDPA), and the replacement has nothing to add."""
     ids, reference = setup[2], setup[3]
     logits = patched_steps(setup, row, ids.shape[1] - 1)
     diff = (logits - reference).abs()
-    print(f'{row}: max |logit diff| {diff.max():.4f}, mean {diff.mean():.5f}')
+    print(f'{row}: max |logit diff| {diff.max():.6f}, mean {diff.mean():.7f}')
     assert torch.equal(logits.argmax(-1), reference.argmax(-1))
-    assert diff.mean() < 0.05 and diff.max() < 1.0
+    assert diff.mean() < 2e-3 and diff.max() < 2e-2
 
 
 def test_options_at_full_budget_match_upstream_clusterkv(setup) -> None:  # noqa: ANN001
     budget = setup[2].shape[1] - 1
     upstream = patched_steps(setup, 'clusterkv', budget)
     for row in ['clusterkv+mp', 'clusterkv+var+mp']:
-        assert (patched_steps(setup, row, budget) - upstream).abs().max() < 0.25, row
+        diff = (patched_steps(setup, row, budget) - upstream).abs().max()
+        print(f'{row} - clusterkv: max |logit diff| {diff:.6f}')
+        assert diff < 2e-2, row
 
 
 def test_sparse_rows_run_and_differ(setup) -> None:  # noqa: ANN001
@@ -128,10 +137,31 @@ def test_seeded_kmeans_is_deterministic(setup) -> None:  # noqa: ANN001
     model, _, _, _, _, _, cluster_attention, _ = setup
     module = model.model.layers[5].self_attn
     gen = torch.Generator(device='cuda').manual_seed(0)
-    keys = torch.randn(1, 8, 3000, 128, device='cuda', generator=gen, dtype=torch.bfloat16)
+    keys = torch.randn(1, 8, 3000, 128, device='cuda', generator=gen)
     first = cluster_attention.build_cluster(keys, NLIST, False, module.cluster_params, 4, None)
     second = cluster_attention.build_cluster(keys, NLIST, False, module.cluster_params, 4, None)
     assert torch.equal(first[1], second[1]) and torch.equal(first[0], second[0])
+
+
+def test_kmeans_runs_at_the_longest_prompts(setup) -> None:  # noqa: ANN001
+    """31.5K clustered keys x 8 KV heads, 400 clusters, 20 iterations (the narrativeqa / gov_report prompts): with
+    upstream's capped pool (initial = maximum) pylibraft raised 'Maximum pool size exceeded' there (jobs 158014,
+    158082, 158083, at 2 GiB); cluster_reset now lets the pool grow from its initial size."""
+    import rmm
+    from pylibraft.cluster import KMeansParams
+
+    model, _, _, _, _, _, cluster_attention, _ = setup
+    assert cluster_attention.MAX_POOL_LIMIT is None
+    cluster_attention.cluster_reset(model)
+    rmm.statistics.enable_statistics()
+    gen = torch.Generator(device='cuda').manual_seed(1)
+    keys = torch.randn(1, 8, 31500, 128, device='cuda', generator=gen, dtype=torch.bfloat16)
+    params = KMeansParams(n_clusters=400, max_iter=20, metric='cosine', seed=0)
+    centroids, indices, _, sizes, _ = cluster_attention.build_cluster(keys, 400, False, params, 4, None)
+    peak = rmm.statistics.get_statistics().peak_bytes
+    print(f'RMM peak during k-means: {peak / 2**30:.2f} GiB (initial pool {cluster_attention.MAX_POOL_SIZE / 2**30:.0f} GiB)')
+    assert centroids.shape == (1, 32, 400, 128) and indices.shape == (8, 31500)
+    assert int(sizes[0].sum()) == 31500
 
 
 def test_cluster_args_follow_upstream_defaults() -> None:
