@@ -85,6 +85,31 @@ KMBatchDecodeWithPagedKVCachePyTorchWrapper::Forward(torch::Tensor q,
 						rope_scale, rope_theta);
 }
 
+void
+KMBatchDecodeWithPagedKVCachePyTorchWrapper::ForwardWithLse(torch::Tensor q,
+												   torch::Tensor o,
+												   torch::Tensor lse,
+												   torch::Tensor paged_kv_data,
+												   torch::Tensor paged_kv_indices,
+												   torch::Tensor paged_kv_indptr,
+												   unsigned int paged_kv_last_page_len,
+												   unsigned int paged_kv_last_page_idx,
+												   float rope_scale,
+												   float rope_theta) {
+	CHECK_INPUT(lse);
+	CHECK_EQ(lse.scalar_type(), torch::kFloat32);
+	CHECK_EQ(lse.numel(), q.size(0) * q.size(1));
+	float* lse_ptr = static_cast<float*>(lse.data_ptr());
+	if (paged_kv_indices.dim() == 1)
+		ForwardImpl<true>(q, o, paged_kv_data, paged_kv_indices, paged_kv_indptr,
+						paged_kv_last_page_len, paged_kv_last_page_idx,
+						rope_scale, rope_theta, lse_ptr);
+	else
+		ForwardImpl<false>(q, o, paged_kv_data, paged_kv_indices, paged_kv_indptr,
+						paged_kv_last_page_len, paged_kv_last_page_idx,
+						rope_scale, rope_theta, lse_ptr);
+}
+
 template<bool full> inline void
 KMBatchDecodeWithPagedKVCachePyTorchWrapper::ForwardImpl(torch::Tensor q,
 												   torch::Tensor o,
@@ -94,7 +119,8 @@ KMBatchDecodeWithPagedKVCachePyTorchWrapper::ForwardImpl(torch::Tensor q,
 												   unsigned int paged_kv_last_page_len,
 												   unsigned int paged_kv_last_page_idx,
 												   float rope_scale,
-												   float rope_theta) {
+												   float rope_theta,
+												   float* lse) {
 	constexpr size_t batch_size = 1;
 	
 	#ifdef BSK_TORCH_CHECK
@@ -161,7 +187,7 @@ KMBatchDecodeWithPagedKVCachePyTorchWrapper::ForwardImpl(torch::Tensor q,
 														static_cast<c_type*>(q.data_ptr()),
 														paged_kv,
 														static_cast<c_type*>(o.data_ptr()),
-														/*lse=*/nullptr,
+														lse,
 														num_qo_heads,
 														RotaryMode::kNone,
 														rope_scale,

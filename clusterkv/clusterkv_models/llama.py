@@ -24,6 +24,7 @@ from clusterkv.utils import rms_norm_forward
 logger = logging.get_logger(__name__)
 
 _CONFIG_FOR_DOC = "LlamaConfig"
+MLP_CHUNK = 16384  # positions per MLP call in long prefills (YUI-KV)
 
 
 # Copied from transformers.models.bart.modeling_bart._make_causal_mask
@@ -95,6 +96,12 @@ class LlamaMLP(nn.Module):
             intermediate_states = (self.act_fn(gate_proj) * up_proj).split(slice, dim=2)
             down_proj = [F.linear(intermediate_states[i], down_proj_slices[i]) for i in range(self.pretraining_tp)]
             down_proj = sum(down_proj)
+        elif x.dim() == 3 and x.shape[1] > MLP_CHUNK:
+            # YUI-KV: long prefills in chunks of positions, so that the 3 x [P, intermediate] activations fit
+            down_proj = torch.empty_like(x)
+            for start in range(0, x.shape[1], MLP_CHUNK):
+                part = x[:, start:start + MLP_CHUNK]
+                down_proj[:, start:start + MLP_CHUNK] = self.down_proj(self.act_fn(self.gate_proj(part)) * self.up_proj(part))
         else:
             down_proj = self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
@@ -308,6 +315,7 @@ class LlamaModel(LlamaPreTrainedModel):
         self.gradient_checkpointing = False
         
         self.controller: ClusterKVController = None
+        self.controllers: Optional[List[ClusterKVController]] = None  # YUI-KV: one per sequence when batched
         
         # Initialize weights and apply final processing
         self.post_init()
@@ -400,9 +408,8 @@ class LlamaModel(LlamaPreTrainedModel):
             attention_mask = torch.ones(
                 (batch_size, seq_length_with_past), dtype=torch.bool, device=inputs_embeds.device
             )
-        attention_mask = self._prepare_decoder_attention_mask(
-            attention_mask, (batch_size, seq_length), inputs_embeds, past_key_values_length
-        )
+        # YUI-KV: ClusterKVAttention never reads the mask, and the P x P mask does not fit at long prompts
+        attention_mask = None
 
         hidden_states = inputs_embeds
 
@@ -421,21 +428,31 @@ class LlamaModel(LlamaPreTrainedModel):
         # Configure Quest Controller
         # Prepare indices/indptr for newly appended tokens
         assert self.controller is not None, "Please init Controller first."
-        self.controller.prepare_metadata(seq_length)
+        # YUI-KV: a batch of B > 1 sequences uses one controller each (self.controllers)
+        if batch_size == 1:
+            controllers = [self.controller]
+        else:
+            assert self.controllers is not None and len(self.controllers) == batch_size, "one controller per sequence"
+            controllers = self.controllers
+        layer_controller = controllers[0] if batch_size == 1 else controllers
+        for controller in controllers:
+            controller.prepare_metadata(seq_length)
 
         # Skip layers by setting infinite budgets
         if self._skip_layer > 0:
-            self.controller.set_token_budget(self.controller._max_page_limit)
-            self.controller.begin_forward(seq_length)
+            for controller in controllers:
+                controller.set_token_budget(controller._max_page_limit)
+                controller.begin_forward(seq_length)
 
         for idx, decoder_layer in enumerate(self.layers):
             # Configure regular skipping layers
             if idx == self._skip_layer:
-                self.controller.end_forward()
-                self.controller.set_token_budget(self._token_budget)
-                # Avoid the redundant init/copy of metadata
-                # if previous skip layer does, then skip it again
-                self.controller.begin_forward(seq_length, updateTensor=(idx==0))
+                for controller in controllers:
+                    controller.end_forward()
+                    controller.set_token_budget(self._token_budget)
+                    # Avoid the redundant init/copy of metadata
+                    # if previous skip layer does, then skip it again
+                    controller.begin_forward(seq_length, updateTensor=(idx==0))
 
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)
@@ -455,7 +472,7 @@ class LlamaModel(LlamaPreTrainedModel):
                     past_key_value=past_key_value,
                     output_attentions=output_attentions,
                     use_cache=use_cache,
-                    controller=self.controller,
+                    controller=layer_controller,
                 )
                 torch.cuda.nvtx.range_pop()
 
@@ -468,7 +485,8 @@ class LlamaModel(LlamaPreTrainedModel):
                 all_self_attns += (layer_outputs[1],)
         
         # Configure Quest Controller
-        self.controller.end_forward()
+        for controller in controllers:
+            controller.end_forward()
 
         torch.cuda.nvtx.range_push("lastnorm")
         hidden_states = self.norm(hidden_states)
@@ -514,20 +532,24 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
         sink = 16,
         window = 320,
         window_nlist = 8,
-        offload = False
+        offload = False,
+        batch_size: int = 1,
+        **options,
     ):
         """
         Init function for Quest. Must be called before forwarding.
         This function allocates all GPU memory for max_seq_len KV-Cache.
         """
         assert self.model.controller is None, "Can't init Quest Controller twice."
+        # YUI-KV: ``options`` are the ClusterKVController options (score, replace, merge_weight, merge_window,
+        # max_new_tokens, overlap_build, kmeans_seed); batch_size > 1 makes one controller per sequence.
         
         config = self._config
         self.model._nlist = nlist
         self.model._token_budget = token_budget
         self.model._skip_layer = 2
         
-        self.model.controller = ClusterKVController(
+        controller_args = dict(
             num_layers=config.num_hidden_layers,
             num_heads=config.num_attention_heads,
             num_kv_heads=config.num_key_value_heads,
@@ -542,8 +564,22 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
             sink=sink,
             window=window,
             window_nlist=window_nlist,
-            offload=offload
+            offload=offload,
         )
+        if batch_size > 1 and options.get("merge_weight") is not None:
+            # the merged caches of a batch live in one tensor per layer, so that a step attends for all sequences
+            from clusterkv.clusterkv_utils.yui_ext import MergedCache
+            head_dim = config.hidden_size // config.num_attention_heads
+            options["merged_cache"] = MergedCache(
+                config.num_hidden_layers, config.num_key_value_heads, head_dim, sink, nlist,
+                options.get("merge_window", 64), options.get("max_new_tokens", 1024), options["merge_weight"], dtype,
+                device, batch=batch_size)
+        slot_options = lambda b: dict(options, merge_slot=b) if "merged_cache" in options else options
+        self.model.controller = ClusterKVController(**controller_args, **slot_options(0))
+        self.model.controllers = None
+        if batch_size > 1:
+            self.model.controllers = [self.model.controller] + [
+                ClusterKVController(**controller_args, **slot_options(b)) for b in range(1, batch_size)]
         
         print(f"ClusterKV allocates KV-Cache of {max_seq_len} tokens")
         print(f"Token budget is set to {token_budget}")
@@ -555,6 +591,14 @@ class LlamaForCausalLM(LlamaPreTrainedModel):
         """
         assert self.model.controller is not None, "Must be called after init."
         self.model.controller.clean_states()
+        for controller in (self.model.controllers or [])[1:]:
+            controller.clean_states()
+
+    def clusterkv_tile(self):
+        """YUI-KV: copy the state of the first controller (after a batch-1 prefill) to the others, so that the batch
+        decodes identical requests (as YUI-KV's batched benchmarks tile one prefilled cache)."""
+        for controller in (self.model.controllers or [])[1:]:
+            controller.copy_from(self.model.controller)
 
     def get_input_embeddings(self):
         return self.model.embed_tokens

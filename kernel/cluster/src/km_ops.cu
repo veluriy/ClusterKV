@@ -13,7 +13,8 @@ PYBIND11_MODULE(_clusterkv_knl, m) {
 		.def(py::init(&KMBatchDecodeWithPagedKVCachePyTorchWrapper::Create))
 		.def("begin_forward", &KMBatchDecodeWithPagedKVCachePyTorchWrapper::BeginForward)
 		.def("end_forward", &KMBatchDecodeWithPagedKVCachePyTorchWrapper::EndForward)
-		.def("forward", &KMBatchDecodeWithPagedKVCachePyTorchWrapper::Forward);
+		.def("forward", &KMBatchDecodeWithPagedKVCachePyTorchWrapper::Forward)
+		.def("forward_with_lse", &KMBatchDecodeWithPagedKVCachePyTorchWrapper::ForwardWithLse);
 	m.def("update_centroids", &update_centroids, "Build KMeans clusters and predict");
 	m.def("count_labels", &count_labels, "Build KMeans clusters and predict");
 	m.def("get_sel_indices", &get_sel_indices, "Build KMeans clusters and predict");

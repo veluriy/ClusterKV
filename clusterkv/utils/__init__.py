@@ -56,6 +56,10 @@ def rms_norm_forward(
     weight: torch.Tensor,
     epsilon: float,
 ) -> torch.Tensor:
+    # YUI-KV: the kernel normalizes input.size(1) rows of a 3-D input (it ignores the batch dimension), so a batch
+    # is passed as one sequence of batch x seq_len rows
+    shape = input.shape
+    input = input.reshape(1, -1, shape[-1])
     o = torch.empty_like(input, dtype=input.dtype, device=input.device)
     f = _kernels.rms_norm_forward
     f(
@@ -64,7 +68,7 @@ def rms_norm_forward(
         o,
         epsilon,
     )
-    return o
+    return o.view(shape)
 
 def append_kv(
     k: torch.Tensor,

@@ -80,3 +80,22 @@ class BatchDecodeWithPagedKVCacheWrapper:
             rope_scale,
             rope_theta,
         )
+
+    def forward_with_lse(
+        self,
+        q: torch.Tensor,
+        o: torch.Tensor,
+        lse: torch.Tensor,
+        paged_kv_data: torch.Tensor,
+        paged_kv_indices: torch.Tensor,
+        paged_kv_indptr: torch.Tensor,
+        paged_kv_last_page_len: int,
+        paged_kv_last_page_idx: int,
+        rope_scale: Optional[float] = None,
+        rope_theta: Optional[float] = None,
+    ):
+        """forward that also writes the log-sum-exp of every query head into lse (float32, base 2 as FlashInfer)."""
+        self._wrapper.forward_with_lse(
+            q, o, lse, paged_kv_data, paged_kv_indices, paged_kv_indptr, paged_kv_last_page_len,
+            paged_kv_last_page_idx, 1.0 if rope_scale is None else rope_scale, 1e4 if rope_theta is None else rope_theta,
+        )
