@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import Tensor
+from torch.nn.attention import SDPBackend
 
 from clusterkv import variants
 
@@ -262,7 +263,9 @@ class MergedCache:
             rem = variants.rem_cgf(v, counts.clamp_min(1).log()[:, None, :])  # [S * Hkv, G, m]
             bias = bias.expand(-1, -1, groups, -1).clone()
             bias[..., merged] += rem.reshape(seqs, heads_kv, groups, self.nlist).to(bias.dtype)
-        out = torch.nn.functional.scaled_dot_product_attention(qg, ck, cv, attn_mask=bias)  # [S, Hkv, G, D]
+        # cuDNN's SDPA has no plan for this shape (and needs NVRTC): memory-efficient kernel, or the math fallback
+        with torch.nn.attention.sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH]):
+            out = torch.nn.functional.scaled_dot_product_attention(qg, ck, cv, attn_mask=bias)  # [S, Hkv, G, D]
         return out.reshape(seqs, heads, dim)
 
     def storage(self) -> dict[str, int]:
